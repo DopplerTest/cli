@@ -25,6 +25,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// endedByKill reports whether a process that Kill was sent to ended from the SIGKILL.
+// Kill also succeeds on a process that has exited but not been waited for yet, so how
+// the process ended decides it.
+func endedByKill(killErr error, state *os.ProcessState) bool {
+	status, ok := state.Sys().(syscall.WaitStatus)
+	return killErr == nil && ok && status.Signaled() && status.Signal() == syscall.SIGKILL
+}
+
 // highestSignal is the highest signal number of any system, the 64 of Linux.
 const highestSignal = 64
 

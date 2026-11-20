@@ -17,6 +17,12 @@ package utils
 
 import "os"
 
+// endedByKill reports whether a process that Kill was sent to ended from it. Kill fails
+// on a process that has already exited, so on Windows its success decides it.
+func endedByKill(killErr error, _ *os.ProcessState) bool {
+	return killErr == nil
+}
+
 // jobSignals returns no signal, which stands for all of them. Windows has no job
 // control to leave a signal to.
 func jobSignals() []os.Signal {
