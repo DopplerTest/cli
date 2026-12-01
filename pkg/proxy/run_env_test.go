@@ -134,7 +134,7 @@ func TestCAFilesAddTheProxyCAToTheRootsTheUserAlreadyTrusts(t *testing.T) {
 	}
 	proxyCAPath := agentproxy.CACertPath("/data")
 	bundleOf := func(certificates ...string) []CAFile {
-		return []CAFile{fileOf("ca-bundle", []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"}, certificates...)}
+		return []CAFile{fileOf("ca-bundle", []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE"}, certificates...)}
 	}
 	nodeExtraOf := func(certificates ...string) CAFile {
 		return fileOf("node-extra-ca-certs", []string{"NODE_EXTRA_CA_CERTS"}, certificates...)

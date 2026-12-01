@@ -19,7 +19,9 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -34,14 +36,35 @@ import (
 // drives on each TTL.
 type dopplerSource struct {
 	config models.ScopedOptions
+	// tokenPath, when set, is the file the config's service token is read from on
+	// every load, in place of the token in config.
+	tokenPath string
 
 	mu      sync.Mutex
 	secrets map[string]string
+	project string
+	name    string
 }
 
-// NewDopplerSource returns a SecretSource backed by the resolved CLI config.
-func NewDopplerSource(config models.ScopedOptions) agentproxy.SecretSource {
-	return &dopplerSource{config: config}
+// ConfigSource is the secret source for one config added to the proxy.
+type ConfigSource interface {
+	agentproxy.SecretSource
+	// Names are the project and config names Doppler reported on the last load.
+	Names() (project, config string)
+}
+
+// SourceForConfig reads entry's secrets with its own service token, which it reads
+// from disk on every load, so a rotated token is used without a restart. It sends no
+// project or config name, since the token picks the config, and so a rename in Doppler
+// does not break reads. base supplies the API host and the TLS setting.
+func SourceForConfig(entry ConfigEntry, base models.ScopedOptions) ConfigSource {
+	return &dopplerSource{config: base, tokenPath: ConfigTokenPath(entry.ID)}
+}
+
+func (s *dopplerSource) Names() (string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.project, s.name
 }
 
 // load fetches the config's secrets and replaces the snapshot.
@@ -56,18 +79,45 @@ var dopplerMetadata = map[string]bool{
 }
 
 func (s *dopplerSource) load() (map[string]string, error) {
-	computed, err := controllers.GetSecrets(s.config)
+	opts := s.config
+	if s.tokenPath != "" {
+		token, err := os.ReadFile(s.tokenPath)
+		if err != nil {
+			return nil, fmt.Errorf("unable to read the config's service token: %w", err)
+		}
+		opts.Token.Value = strings.TrimSpace(string(token))
+		// GetSecrets exits the process on an empty token, which would stop the proxy.
+		if opts.Token.Value == "" {
+			return nil, fmt.Errorf("the config's service token file %s is empty", s.tokenPath)
+		}
+		opts.EnclaveProject.Value = ""
+		opts.EnclaveConfig.Value = ""
+	}
+	computed, err := controllers.GetSecrets(opts)
 	if !err.IsNil() {
 		return nil, err.Unwrap()
 	}
 	m := make(map[string]string, len(computed))
-	for name, cs := range computed {
-		if cs.ComputedValue != nil && !dopplerMetadata[name] {
-			m[name] = *cs.ComputedValue
+	var project, name string
+	for key, cs := range computed {
+		if cs.ComputedValue == nil {
+			continue
+		}
+		switch {
+		case key == "DOPPLER_PROJECT":
+			project = *cs.ComputedValue
+		case key == "DOPPLER_CONFIG":
+			name = *cs.ComputedValue
+		}
+		// A name that is not a valid variable name could not reach the agent's
+		// environment, and would not be safe to write into a policy file.
+		if !dopplerMetadata[key] && ValidSecretName(key) {
+			m[key] = *cs.ComputedValue
 		}
 	}
 	s.mu.Lock()
 	s.secrets = m
+	s.project, s.name = project, name
 	s.mu.Unlock()
 	return m, nil
 }

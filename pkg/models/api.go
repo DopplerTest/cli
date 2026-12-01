@@ -87,6 +87,7 @@ type EnvironmentInfo struct {
 // ConfigInfo project info
 type ConfigInfo struct {
 	Name           string             `json:"name"`
+	Slug           string             `json:"slug"`
 	Root           bool               `json:"root"`
 	Locked         bool               `json:"locked"`
 	Environment    string             `json:"environment"`

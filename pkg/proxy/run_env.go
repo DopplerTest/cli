@@ -137,7 +137,7 @@ type CAFile struct {
 
 // caBundleVars each name the only roots a client trusts. An OpenSSL client pointed at
 // the proxy's CA alone could verify no connection the proxy does not intercept.
-var caBundleVars = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"}
+var caBundleVars = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE"}
 
 // nodeExtraCAVar names roots Node adds to its own, so its file needs no system roots.
 const nodeExtraCAVar = "NODE_EXTRA_CA_CERTS"
@@ -250,7 +250,9 @@ func joinCertificates(files ...[]byte) []byte {
 const loopbackNoProxy = "localhost,127.0.0.1,::1"
 
 // dopplerTokenEnv names the user's own Doppler token. An agent that held it could read
-// the real secrets straight from the Doppler API, so Base never passes it on.
+// the real secrets straight from the Doppler API, so Base never passes it on. The link's
+// env file brings its own DOPPLER_TOKEN: usually a placeholder for the config's
+// read-only service token, which the proxy exchanges only toward the Doppler API.
 const dopplerTokenEnv = "DOPPLER_TOKEN"
 
 // Environ returns the environment the agent starts with. A later entry wins over an

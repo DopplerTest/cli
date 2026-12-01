@@ -1,0 +1,138 @@
+# Build the preview CLI that the desktop app carries inside its bundle, and publish it to
+# the bucket the app's src-tauri/prepare-cli.sh downloads from.
+#
+# Run it by hand from the Actions tab, on the branch to release, with the version to
+# publish (X.Y.Z). The app pins each version's archives by hash, so a version is never
+# overwritten: a version with any file in the bucket is refused, and each upload asks the
+# bucket to refuse it too. checksums.txt goes up last, so a run that fails partway leaves
+# no hashes to pin, and the next run takes a new version. No tag is needed or made, and
+# the job summary names the commit that was built.
+#
+# Secrets:
+#   AGENT_PROXY_PAT — token with read access to DopplerTest/agent-proxy, so `go` can fetch
+#                     that private module during the build.
+#   GCP_KEY_DEMO    — service-account key with write access to the bucket. The app's
+#                     release-app workflow uses the same key.
+#
+# Publishes to:
+#   gs://doppler-proxy-beta/doppler-beta/<version>/doppler-beta_<version>_macOS_arm64.tar.gz
+#   gs://doppler-proxy-beta/doppler-beta/<version>/doppler-beta_<version>_macOS_amd64.tar.gz
+#   gs://doppler-proxy-beta/doppler-beta/<version>/checksums.txt
+#
+# These paths are the ones prepare-cli.sh reads, so they change together with that script.
+# The job summary prints the lines to put in the app's src-tauri/bundled-cli.conf.
+name: release-preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-preview
+
+env:
+  BUCKET: doppler-proxy-beta
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Check the version
+        run: |
+          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The version must look like 0.2.0, not \"$VERSION\"." >&2
+            exit 1
+          fi
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Allow fetching the private agent-proxy module
+        env:
+          TOKEN: ${{ secrets.AGENT_PROXY_PAT }}
+        run: |
+          git config --global \
+            url."https://x-access-token:${TOKEN}@github.com/DopplerTest/".insteadOf \
+            "https://github.com/DopplerTest/"
+          echo "GOPRIVATE=github.com/DopplerTest/*" >> "$GITHUB_ENV"
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Authenticate to the bucket
+        env:
+          GCP_KEY_DEMO: ${{ secrets.GCP_KEY_DEMO }}
+        run: |
+          printf '%s' "$GCP_KEY_DEMO" > "$RUNNER_TEMP/gcp.json"
+          gcloud auth activate-service-account --key-file="$RUNNER_TEMP/gcp.json"
+
+      - name: Refuse a version that is already in the bucket
+        run: |
+          # This gives a clear message. The upload's precondition below is what keeps a
+          # published file from being replaced, even when this listing fails.
+          if gcloud storage ls "gs://${BUCKET}/doppler-beta/${VERSION}/" >/dev/null 2>&1; then
+            echo "doppler-beta/${VERSION} already has files in the bucket. Run again with a new version." >&2
+            exit 1
+          fi
+
+      - name: Build
+        run: sh scripts/build-preview.sh "$VERSION" dist
+
+      - name: Check the binaries
+        run: |
+          mkdir "$RUNNER_TEMP/home"
+          for arch in arm64 amd64; do
+            mkdir "$RUNNER_TEMP/$arch"
+            tar -xzf "dist/doppler-beta_${VERSION}_macOS_${arch}.tar.gz" -C "$RUNNER_TEMP/$arch" doppler-beta
+          done
+          [ "$(lipo -archs "$RUNNER_TEMP/arm64/doppler-beta")" = arm64 ]
+          [ "$(lipo -archs "$RUNNER_TEMP/amd64/doppler-beta")" = x86_64 ]
+          # The runner is arm64, so only that binary runs here. The --version output shows
+          # the version was stamped in, and the missing update command shows SelfUpdate is off.
+          got="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler-beta" --version)"
+          if [ "$got" != "v${VERSION}" ]; then
+            echo "The build reports ${got}, not v${VERSION}." >&2
+            exit 1
+          fi
+          help="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler-beta" --help)"
+          if printf '%s\n' "$help" | grep -Eq '^[[:space:]]+update[[:space:]]'; then
+            echo "The build still lists the update command." >&2
+            exit 1
+          fi
+
+      - name: Publish
+        run: |
+          # The bucket uses uniform bucket-level access, so objects are public through the
+          # bucket's own policy and take no per-object ACL. A generation of 0 makes the bucket
+          # refuse an upload to a name that already exists.
+          for file in "doppler-beta_${VERSION}_macOS_arm64.tar.gz" "doppler-beta_${VERSION}_macOS_amd64.tar.gz" checksums.txt; do
+            gcloud storage cp "dist/${file}" "gs://${BUCKET}/doppler-beta/${VERSION}/${file}" \
+              --if-generation-match=0 --cache-control='public, max-age=300'
+          done
+
+      - name: Summarize
+        run: |
+          {
+            echo "Published doppler-beta ${VERSION} from ${GITHUB_SHA}."
+            echo
+            echo "To bundle it, set these lines in the app's src-tauri/bundled-cli.conf:"
+            echo
+            echo '```'
+            echo "version=${VERSION}"
+            echo "sha256_macos_arm64=$(awk '/_macOS_arm64\.tar\.gz$/ { print $1 }' dist/checksums.txt)"
+            echo "sha256_macos_amd64=$(awk '/_macOS_amd64\.tar\.gz$/ { print $1 }' dist/checksums.txt)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

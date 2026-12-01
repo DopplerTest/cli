@@ -28,25 +28,21 @@ import (
 // Additional engines register themselves the same way, which is what makes the
 // --engine flag pluggable.
 // The masked-hash engine takes a change of policy in place, so proxy start can reload
-// a saved config without minting new masks.
+// a saved change without a restart.
 var _ Reloader = (*agentproxy.Server)(nil)
 
 func init() {
 	Register("masked-hash", func(opts Options) (Engine, error) {
 		return agentproxy.New(agentproxy.Config{
-			ListenAddr:            opts.ListenAddr,
-			Secrets:               opts.Secrets,
-			DataDir:               opts.DataDir,
-			LogWriter:             opts.LogWriter,
-			AgentEnvPath:          opts.AgentEnvPath,
-			PassthroughHosts:      opts.PassthroughHosts,
-			UpstreamProxy:         opts.UpstreamProxy,
-			ProxyAuthToken:        opts.ProxyAuthToken,
-			Binding:               opts.Binding,
-			AllowPrivateEgress:    opts.AllowPrivateEgress,
-			AllowProtocolUpgrades: opts.AllowProtocolUpgrades,
-			Methods:               opts.Methods,
-			PassByValue:           opts.PassByValue,
+			ListenAddr:         opts.ListenAddr,
+			MaskKey:            opts.MaskKey,
+			Policy:             opts.Policy,
+			DataDir:            opts.DataDir,
+			LogWriter:          opts.LogWriter,
+			UpstreamProxy:      opts.UpstreamProxy,
+			AllowPrivateEgress: opts.AllowPrivateEgress,
+			Events:             opts.Events,
+			RunID:              opts.RunID,
 		})
 	})
 }

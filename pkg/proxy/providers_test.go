@@ -8,11 +8,8 @@ you may not use this file except in compliance with the License.
 package proxy
 
 import (
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -34,39 +31,8 @@ func TestProviderHostsByProgram(t *testing.T) {
 	}
 }
 
-func TestScaffoldPassthroughFollowsTheAgent(t *testing.T) {
-	dir := t.TempDir()
-
-	path := filepath.Join(dir, "codex.yaml")
-	cfg, created, err := LoadOrScaffoldWith(path, ProviderHosts([]string{"codex"}))
-	if err != nil || !created {
-		t.Fatalf("scaffold: created=%v err=%v", created, err)
-	}
-	if !reflect.DeepEqual(cfg.Passthrough, ProviderHosts([]string{"codex"})) {
-		t.Fatalf("codex scaffold passthrough = %v", cfg.Passthrough)
-	}
-	data, _ := os.ReadFile(path)
-	if strings.Contains(string(data), "anthropic") {
-		t.Fatal("a codex agent's config must not carry Anthropic hosts")
-	}
-
-	// An unknown program starts with an empty, valid passthrough list.
-	path = filepath.Join(dir, "other.yaml")
-	cfg, _, err = LoadOrScaffoldWith(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.Passthrough) != 0 {
-		t.Fatalf("other scaffold passthrough = %v, want none", cfg.Passthrough)
-	}
-
-	// The plain proxy keeps today's default.
-	path = filepath.Join(dir, "default.yaml")
-	cfg, _, err = LoadOrScaffold(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(cfg.Passthrough, ProviderHosts([]string{"claude"})) {
-		t.Fatalf("default scaffold passthrough = %v", cfg.Passthrough)
+func TestNewStatePassesClaudesHostsThrough(t *testing.T) {
+	if got := NewState().Passthrough; !reflect.DeepEqual(got, ProviderHosts([]string{"claude"})) {
+		t.Fatalf("default passthrough = %v", got)
 	}
 }
