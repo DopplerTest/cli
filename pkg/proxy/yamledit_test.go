@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSetStateSettingKeepsTheRestOfTheFile(t *testing.T) {
@@ -201,4 +202,70 @@ func TestSetPolicyValue(t *testing.T) {
 		}
 	}
 	assertKept(t, path)
+}
+
+func TestAddAndRemoveGrant(t *testing.T) {
+	path := policyFixture(t)
+	standing := agentproxy.Rule{Host: "api.vercel.com"}
+	if err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
+		t.Fatal(err)
+	}
+	grant := agentproxy.Rule{Host: "api.vercel.com", Methods: []string{"POST"}, Once: true,
+		Expires: time.Date(2026, 12, 1, 18, 10, 0, 0, time.UTC), Grant: "g_0001", Run: "r_1f2e3d4c"}
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cfg.Bindings["VERCEL_TOKEN"]
+	if len(rules) != 2 || !rules[1].Once || rules[1].Grant != "g_0001" || rules[1].Run != "r_1f2e3d4c" || !rules[1].Expires.Equal(grant.Expires) {
+		t.Fatalf("VERCEL_TOKEN rules = %+v", rules)
+	}
+	// Removing the standing rule leaves the grant, and the other way round.
+	if err := RemoveGrant("cfg-1", "g_0001"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ = LoadPolicyFile(path)
+	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || rules[0].Once {
+		t.Fatalf("after removing the grant: %+v", rules)
+	}
+	if err := RemoveGrant("cfg-1", "g_0001"); err != ErrNoSuchRule {
+		t.Fatalf("removing a grant that is gone: %v", err)
+	}
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+		t.Fatal(err)
+	}
+	again := grant
+	again.Run = "r_99999999"
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", again); err == nil {
+		t.Fatal("a second grant with the same ID was taken")
+	}
+	if err := RemoveGrant("cfg-1", "g_0001"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "api.vercel.com", Once: true}); err == nil {
+		t.Fatal("a grant with no expiry, grant ID or run was added")
+	}
+	assertKept(t, path)
+}
+
+func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
+	path := policyFixture(t)
+	standing := agentproxy.Rule{Host: "api.vercel.com"}
+	grant := agentproxy.Rule{Host: "api.vercel.com", Once: true, Expires: time.Now().Add(time.Minute), Grant: "g_0002", Run: "r_00000001"}
+	if err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ := LoadPolicyFile(path)
+	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || rules[0].Grant != "g_0002" {
+		t.Fatalf("after removing the standing rule: %+v", rules)
+	}
 }

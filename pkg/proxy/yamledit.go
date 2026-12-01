@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	agentproxy "github.com/DopplerTest/agent-proxy"
 	"gopkg.in/yaml.v3"
@@ -221,6 +222,12 @@ func ruleNode(rule agentproxy.Rule) *yaml.Node {
 	if len(rule.Methods) > 0 {
 		setMapValue(m, "methods", sequence(rule.Methods))
 	}
+	if rule.Once {
+		setMapValue(m, "once", &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"})
+		setMapValue(m, "expires", scalar(rule.Expires.UTC().Format(time.RFC3339)))
+		setMapValue(m, "grant", scalar(rule.Grant))
+		setMapValue(m, "run", scalar(rule.Run))
+	}
 	return m
 }
 
@@ -238,7 +245,8 @@ func sameRule(a, b agentproxy.Rule) bool {
 		slices.Sort(out)
 		return out
 	}
-	return a.Host == b.Host && slices.Equal(paths(a.Paths), paths(b.Paths)) && slices.Equal(upper(a.Methods), upper(b.Methods))
+	return a.Host == b.Host && slices.Equal(paths(a.Paths), paths(b.Paths)) && slices.Equal(upper(a.Methods), upper(b.Methods)) &&
+		a.Once == b.Once && a.Grant == b.Grant
 }
 
 func checkRule(secret string, rule agentproxy.Rule) error {
@@ -313,6 +321,73 @@ func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
 		}
 		if len(rules.Content) == 0 {
 			deleteMapValue(bindings, secret)
+		}
+		return nil
+	})
+}
+
+// AddGrant adds an Allow Once grant for secret: a once-rule that the running proxy of
+// rule.Run honors for the requests of one task, starting at its first use, or not at
+// all after rule.Expires.
+func AddGrant(configID, secret string, rule agentproxy.Rule) error {
+	if !rule.Once || rule.Grant == "" || rule.Run == "" || rule.Expires.IsZero() {
+		return errors.New("a grant needs once, expires, grant and run")
+	}
+	if err := checkRule(secret, rule); err != nil {
+		return err
+	}
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		bindings := bindingsOf(root)
+		// A grant ID names one grant, so a second one with the same ID, perhaps for
+		// another run, is refused rather than taken for the first.
+		for i := 0; i+1 < len(bindings.Content); i += 2 {
+			for _, item := range bindings.Content[i+1].Content {
+				var r agentproxy.Rule
+				if item.Decode(&r) == nil && r.Once && r.Grant == rule.Grant {
+					return fmt.Errorf("grant %s is already in the policy", rule.Grant)
+				}
+			}
+		}
+		rules := mapValue(bindings, secret)
+		if rules == nil || rules.Kind != yaml.SequenceNode {
+			rules = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			setMapValue(bindings, secret, rules)
+		}
+		rules.Content = append(rules.Content, ruleNode(rule))
+		return nil
+	})
+}
+
+// RemoveGrant removes the once-rule with this grant ID from the policy file of
+// configID, whichever secret it is under.
+func RemoveGrant(configID, grant string) error {
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		bindings := mapValue(root, "bindings")
+		if bindings == nil || bindings.Kind != yaml.MappingNode {
+			return ErrNoSuchRule
+		}
+		found := false
+		for i := 0; i+1 < len(bindings.Content); i += 2 {
+			rules := bindings.Content[i+1]
+			if rules.Kind != yaml.SequenceNode {
+				continue
+			}
+			rules.Content = slices.DeleteFunc(rules.Content, func(item *yaml.Node) bool {
+				var r agentproxy.Rule
+				match := item.Decode(&r) == nil && r.Once && r.Grant == grant
+				found = found || match
+				return match
+			})
+		}
+		if !found {
+			return ErrNoSuchRule
+		}
+		for i := 0; i+1 < len(bindings.Content); {
+			if rules := bindings.Content[i+1]; rules.Kind == yaml.SequenceNode && len(rules.Content) == 0 {
+				bindings.Content = append(bindings.Content[:i], bindings.Content[i+2:]...)
+				continue
+			}
+			i += 2
 		}
 		return nil
 	})

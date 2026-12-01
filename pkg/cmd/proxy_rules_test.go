@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
 )
@@ -90,5 +91,56 @@ func TestProxyRulesAddAtTheSameTime(t *testing.T) {
 	data, _ := os.ReadFile(proxy.ConfigPolicyPath("cfg-web-dev"))
 	if !strings.Contains(string(data), "# Destination policy") {
 		t.Errorf("the policy file lost its comments:\n%s", data)
+	}
+}
+
+func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"VERCEL_TOKEN": "v"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com"); run.code == 0 || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("allow-once with no proxy exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	t.Setenv("HOME", home)
+	info, _, _ := proxy.ReadLock()
+
+	run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "post", "--json")
+	if run.code != 0 {
+		t.Fatalf("allow-once exited %d: %s", run.code, run.stderr)
+	}
+	var grant proxyGrantView
+	if err := json.Unmarshal([]byte(run.stdout), &grant); err != nil {
+		t.Fatal(err)
+	}
+	expires, err := time.Parse(time.RFC3339, grant.Expires)
+	if err != nil || grant.Run != info.Run || !strings.HasPrefix(grant.Grant, "g_") || grant.Methods[0] != "POST" ||
+		time.Until(expires) < 30*time.Second || time.Until(expires) > 70*time.Second {
+		t.Fatalf("allow-once printed %+v (%v)", grant, err)
+	}
+	cfg, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath("cfg-web-dev"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || !rules[0].Once || rules[0].Grant != grant.Grant || rules[0].Run != info.Run {
+		t.Fatalf("VERCEL_TOKEN rules = %+v", rules)
+	}
+	waitUntil(t, "the running proxy to reload the grant", func() bool {
+		data, _ := os.ReadFile(proxy.EventsPath())
+		return strings.Contains(string(data), `"type":"policy_reloaded"`)
+	})
+
+	if run := runCLI(t, home, "proxy", "rules", "remove", "web/dev", "VERCEL_TOKEN", "--grant", grant.Grant); run.code != 0 {
+		t.Fatalf("rules remove --grant exited %d: %s", run.code, run.stderr)
+	}
+	cfg, _, _ = proxy.LoadPolicyFile(proxy.ConfigPolicyPath("cfg-web-dev"))
+	if len(cfg.Bindings["VERCEL_TOKEN"]) != 0 {
+		t.Fatalf("the grant is still there: %+v", cfg.Bindings)
+	}
+	if run := runCLI(t, home, "proxy", "rules", "remove", "web/dev", "VERCEL_TOKEN", "--json"); run.code == 0 || !strings.HasPrefix(strings.TrimSpace(run.stderr), `{"error":`) {
+		t.Fatalf("rules remove with neither --host nor --grant exited %d: %s", run.code, run.stderr)
 	}
 }
