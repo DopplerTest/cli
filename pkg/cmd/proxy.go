@@ -189,6 +189,12 @@ var proxyStartCmd = &cobra.Command{
 			logger.Printf("agent-proxy: no config has been added, so every connection is refused. Run: %s proxy configs add -p <project> -c <config>", hintProgram(cmd))
 		}
 
+		events, eventsLog, err := proxy.OpenEventSink(run, logOut)
+		if err != nil {
+			utils.HandleError(err, "unable to open the proxy's events file")
+		}
+		defer eventsLog.Close()
+
 		engine, err := factory(proxy.Options{
 			ListenAddr:         address,
 			MaskKey:            maskKey,
@@ -197,6 +203,8 @@ var proxyStartCmd = &cobra.Command{
 			LogWriter:          logOut,
 			UpstreamProxy:      upstreamProxy,
 			AllowPrivateEgress: allowPrivateEgress,
+			Events:             events,
+			RunID:              run,
 		})
 		if err != nil {
 			utils.HandleError(err)

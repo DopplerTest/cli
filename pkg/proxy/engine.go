@@ -51,6 +51,10 @@ type Options struct {
 	// AllowPrivateEgress lets the proxy connect to loopback and private-network
 	// addresses, for local development against a local upstream.
 	AllowPrivateEgress bool
+	// Events receives the proxy's events. RunID names this run, which a one-time
+	// grant has to name to be honored.
+	Events agentproxy.EventSink
+	RunID  string
 }
 
 // Factory builds an Engine from Options.

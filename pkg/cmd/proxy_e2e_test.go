@@ -52,6 +52,8 @@ func init() {
 			DataDir:            opts.DataDir,
 			LogWriter:          opts.LogWriter,
 			AllowPrivateEgress: opts.AllowPrivateEgress,
+			Events:             opts.Events,
+			RunID:              opts.RunID,
 			UpstreamTLS:        &tls.Config{RootCAs: pool},
 		})
 	})

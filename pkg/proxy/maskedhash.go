@@ -41,6 +41,8 @@ func init() {
 			LogWriter:          opts.LogWriter,
 			UpstreamProxy:      opts.UpstreamProxy,
 			AllowPrivateEgress: opts.AllowPrivateEgress,
+			Events:             opts.Events,
+			RunID:              opts.RunID,
 		})
 	})
 }
