@@ -169,9 +169,13 @@ func proxyConfigViewOf(state *proxy.ProxyState, entry proxy.ConfigEntry) proxyCo
 		}
 	}
 	for _, l := range state.LinksFor(entry.ID) {
-		view.Links = append(view.Links, proxyLinkView{ID: l.ID, Dir: l.Dir, Global: l.ID == state.GlobalLink, CreatedAt: l.CreatedAt})
+		view.Links = append(view.Links, proxyLinkViewOf(state, l))
 	}
 	return view
+}
+
+func proxyLinkViewOf(state *proxy.ProxyState, link proxy.LinkEntry) proxyLinkView {
+	return proxyLinkView{ID: link.ID, Dir: link.Dir, Global: link.ID == state.GlobalLink, CreatedAt: link.CreatedAt}
 }
 
 // addProxyConfig adds the project and config in localConfig to the proxy, reading it

@@ -228,3 +228,60 @@ func TestConfigsRotateKeepsAnOldTokenItCouldNotRevoke(t *testing.T) {
 		t.Fatalf("after rotate: token %q, cleanup %+v", entry.TokenSlug, state.Cleanup)
 	}
 }
+
+// remove says which links went with the config: in removed_links with --json, where
+// links stays empty as before, and one line each in the plain output.
+func TestConfigsRemoveListsTheLinksItRemoves(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	dir := linkedDir(t, "site")
+	dirLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", dir)
+	noDir := linkJSON(t, home, "proxy", "link", "web/prd", "--no-dir")
+	run := removeConfig(t, home, apiURL, "web/prd")
+	var printed proxyRemovedView
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || run.code != 0 {
+		t.Fatalf("configs remove exited %d and printed %q: %v %s", run.code, run.stdout, err, run.stderr)
+	}
+	removed := printed.RemovedLinks
+	if len(printed.Links) != 0 || len(removed) != 2 ||
+		removed[0].ID != dirLink.ID || removed[0].Dir != dir || removed[0].Global ||
+		removed[1].ID != noDir.ID || removed[1].Dir != "" || removed[1].CreatedAt == "" {
+		t.Fatalf("configs remove printed links %+v and removed_links %+v", printed.Links, removed)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if links, ok := raw["links"].([]any); !ok || len(links) != 0 {
+		t.Fatalf("links = %#v, want an empty array", raw["links"])
+	}
+
+	dir = linkedDir(t, "app")
+	api.add("web", "stg", "cfg-web-stg", map[string]string{})
+	if run := addConfig(t, home, apiURL, "web", "stg"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	dirLink = linkJSON(t, home, "proxy", "link", "web/stg", "--dir", dir)
+	noDir = linkJSON(t, home, "proxy", "link", "web/stg", "--no-dir")
+	run = runCLI(t, home, "proxy", "configs", "remove", "--token", "dp.ct.login", "--api-host", apiURL, "web/stg")
+	if run.code != 0 || !strings.Contains(run.stdout, "Removed link "+dirLink.ID+" ("+dir+")") || !strings.Contains(run.stdout, "Removed link "+noDir.ID+" (no directory)") {
+		t.Fatalf("configs remove exited %d and printed %q: %s", run.code, run.stdout, run.stderr)
+	}
+
+	global := readState(t, home).GlobalLink
+	run = runCLI(t, home, "proxy", "configs", "remove", "--token", "dp.ct.login", "--api-host", apiURL, "web/dev")
+	if run.code != 0 || !strings.Contains(run.stdout, "Removed web/dev (cfg-web-dev)") || !strings.Contains(run.stdout, "Removed link "+global+" (the global link)") {
+		t.Fatalf("configs remove of the last config exited %d and printed %q: %s", run.code, run.stdout, run.stderr)
+	}
+}
+
+func TestConfigsRemoveWithNoLinkListsNone(t *testing.T) {
+	_, apiURL, home := twoAddedConfigs(t)
+	run := removeConfig(t, home, apiURL, "web/prd")
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &raw); err != nil || run.code != 0 {
+		t.Fatalf("configs remove exited %d and printed %q: %v", run.code, run.stdout, err)
+	}
+	if links, ok := raw["removed_links"].([]any); !ok || len(links) != 0 {
+		t.Fatalf("removed_links = %#v, want an empty array", raw["removed_links"])
+	}
+}

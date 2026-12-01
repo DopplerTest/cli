@@ -131,22 +131,24 @@ func cleanupFor(entry proxy.ConfigEntry) proxy.CleanupEntry {
 	}
 }
 
-// proxyRemovedView is what configs remove prints.
+// proxyRemovedView is what configs remove prints. Links is empty, since the config has
+// no link once it is removed, and RemovedLinks are the links that went with it.
 type proxyRemovedView struct {
 	proxyConfigView
-	TokenRevoked bool `json:"token_revoked"`
+	TokenRevoked bool            `json:"token_revoked"`
+	RemovedLinks []proxyLinkView `json:"removed_links"`
 }
 
 var proxyConfigsRemoveCmd = &cobra.Command{
 	Use:   "remove <config>",
 	Short: "Remove a config from the proxy and revoke its service token",
 	Long: `Remove a config from the proxy, with its links and its files, and revoke its
-service token. A token from your login's workplace is deleted by its ID. A token
-from another workplace is kept for revoking once you log in to that workplace,
-unless --revoke-by-token revokes it now, with every token kept that way before,
-which emails every user who can manage service tokens on those configs. The global
-link's config can only be removed while no other config is added: run proxy use
-first.`,
+service token. It lists each link it removes. A token from your login's workplace
+is deleted by its ID. A token from another workplace is kept for revoking once you
+log in to that workplace, unless --revoke-by-token revokes it now, with every token
+kept that way before, which emails every user who can manage service tokens on
+those configs. The global link's config can only be removed while no other config
+is added: run proxy use first.`,
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		byToken, _ := cmd.Flags().GetBool("revoke-by-token")
@@ -164,6 +166,7 @@ first.`,
 
 		view := proxyRemovedView{proxyConfigView: proxyConfigViewOf(state, entry)}
 		view.Links = []proxyLinkView{}
+		view.RemovedLinks = []proxyLinkView{}
 		var revokeErr error
 		err = proxy.WithWriteLock(func() error {
 			state, err := proxy.LoadState()
@@ -196,6 +199,7 @@ first.`,
 				state.Cleanup = append(state.Cleanup, kept)
 			}
 			for _, link := range state.LinksFor(entry.ID) {
+				view.RemovedLinks = append(view.RemovedLinks, proxyLinkViewOf(state, link))
 				_ = os.RemoveAll(proxy.LinkDir(link.ID))
 				if link.ID == state.GlobalLink {
 					state.GlobalLink = ""
@@ -223,6 +227,16 @@ first.`,
 			return
 		}
 		utils.Print(fmt.Sprintf("Removed %s (%s)", entry.Label(), entry.ID))
+		for _, link := range view.RemovedLinks {
+			where := link.Dir
+			switch {
+			case link.Global:
+				where = "the global link"
+			case where == "":
+				where = "no directory"
+			}
+			utils.Print(fmt.Sprintf("Removed link %s (%s)", link.ID, where))
+		}
 	},
 }
 

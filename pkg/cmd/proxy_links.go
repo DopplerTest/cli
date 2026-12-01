@@ -40,7 +40,7 @@ type proxyLinkDetailView struct {
 
 func proxyLinkDetailViewOf(state *proxy.ProxyState, link proxy.LinkEntry) proxyLinkDetailView {
 	view := proxyLinkDetailView{
-		proxyLinkView: proxyLinkView{ID: link.ID, Dir: link.Dir, Global: link.ID == state.GlobalLink, CreatedAt: link.CreatedAt},
+		proxyLinkView: proxyLinkViewOf(state, link),
 		Config:        link.Config,
 	}
 	if entry, ok := state.FindConfig(link.Config); ok {
