@@ -97,6 +97,46 @@ var proxyConfigsListCmd = &cobra.Command{
 	},
 }
 
+var proxyConfigsNamesCmd = &cobra.Command{
+	Use:   "names <config>",
+	Short: "Print the secret names of a config added to the proxy",
+	Long: `Print the secret names of a config added to the proxy, read with the config's own
+service token, so a config from another workplace still lists. The config is a
+config ID or <project>/<config>.`,
+	Args: cobra.ExactArgs(1),
+	Run: func(cmd *cobra.Command, args []string) {
+		state, err := proxy.LoadState()
+		if err != nil {
+			utils.HandleError(err)
+		}
+		entry := addedConfig(cmd, state, args[0])
+		names, err := proxy.SourceForConfig(*entry, configuration.LocalConfig(cmd)).List(context.Background())
+		if err != nil {
+			utils.HandleError(err, fmt.Sprintf("unable to list the secrets of %s", entry.Label()))
+		}
+		if utils.OutputJSON {
+			printer.JSON(names)
+			return
+		}
+		for _, name := range names {
+			fmt.Println(name)
+		}
+	},
+}
+
+// addedConfig returns the added config ref names, or exits with a message that says
+// how to add it.
+func addedConfig(cmd *cobra.Command, state *proxy.ProxyState, ref string) *proxy.ConfigEntry {
+	entry, err := state.ResolveConfig(ref)
+	if errors.Is(err, proxy.ErrConfigNotAdded) {
+		utils.HandleError(fmt.Errorf("%s has not been added to the proxy. Run: %s proxy configs add", ref, hintProgram(cmd)))
+	}
+	if err != nil {
+		utils.HandleError(err)
+	}
+	return entry
+}
+
 // proxyConfigView is one config as configs list --json prints it. The app reads this
 // shape, so a field is only ever added.
 type proxyConfigView struct {
@@ -266,5 +306,6 @@ func init() {
 	proxyConfigsAddCmd.Flags().String("unbound", "", "what happens to a secret with no binding: deny or trust-first-use (default from proxy.yaml, else deny)")
 	proxyConfigsCmd.AddCommand(proxyConfigsAddCmd)
 	proxyConfigsCmd.AddCommand(proxyConfigsListCmd)
+	proxyConfigsCmd.AddCommand(proxyConfigsNamesCmd)
 	proxyCmd.AddCommand(proxyConfigsCmd)
 }

@@ -352,3 +352,27 @@ func TestConfigsAddRevokesTheTokenWhenItCannotFinish(t *testing.T) {
 		t.Fatal("the config was added")
 	}
 }
+
+func TestConfigsNamesReadsWithTheConfigsServiceToken(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real", "AWS_KEY": "x"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	// No login: the names come with the config's service token alone.
+	run := runCLI(t, home, "proxy", "configs", "names", "web/dev", "--json", "--api-host", server.URL)
+	if run.code != 0 {
+		t.Fatalf("configs names exited %d: %s", run.code, run.stderr)
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(run.stdout), &names); err != nil || strings.Join(names, ",") != "AWS_KEY,GITHUB_TOKEN" {
+		t.Fatalf("configs names printed %q: %v", run.stdout, err)
+	}
+	if last := api.secretRequests[len(api.secretRequests)-1]; !strings.HasSuffix(last, " dp.st.dev.svca") {
+		t.Fatalf("configs names read with %q", last)
+	}
+	if strings.Contains(run.stdout, "ghp_real") {
+		t.Fatal("configs names printed a value")
+	}
+}
