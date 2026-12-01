@@ -231,6 +231,7 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 			utils.HandleError(err)
 		}
 		if err != nil {
+			requireProxyLogin(cmd).retryCleanup(false)
 			added, entry, err := addProxyConfig(localConfig, "")
 			// A config renamed in Doppler is still added under its old name.
 			var already *configAddedError

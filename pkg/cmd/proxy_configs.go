@@ -51,6 +51,7 @@ read-only service token, so it keeps serving after you switch workplace.`,
 		if localConfig.EnclaveProject.Value == "" || localConfig.EnclaveConfig.Value == "" {
 			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s setup`, or pass --project and --config", hintProgram(cmd)))
 		}
+		requireProxyLogin(cmd).retryCleanup(false)
 		state, entry, err := addProxyConfig(localConfig, unbound)
 		if err != nil {
 			utils.HandleError(err)

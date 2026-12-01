@@ -45,6 +45,10 @@ type fakeDoppler struct {
 	secretRequests []string
 	// revoked are the slugs of the service tokens deleted.
 	revoked []string
+	// revokedByToken are the tokens revoked through /v3/auth/revoke.
+	revokedByToken []string
+	// failRevoke makes every token deletion fail.
+	failRevoke bool
 }
 
 type fakeConfig struct {
@@ -99,11 +103,25 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c := f.configs[key]
 		token := "dp.st." + q.Get("config") + ".svc" + string(rune('a'+len(c.tokens)))
 		c.tokens = append(c.tokens, token)
-		writeJSON(w, map[string]any{"token": map[string]any{"name": body["name"], "key": token, "slug": "tok-" + c.id, "access": "read"}})
+		slug := "tok-" + c.id
+		if len(c.tokens) > 1 {
+			slug += fmt.Sprintf("-%d", len(c.tokens))
+		}
+		writeJSON(w, map[string]any{"token": map[string]any{"name": body["name"], "key": token, "slug": slug, "access": "read"}})
 	case "/v3/configs/config/tokens/token":
+		if f.failRevoke {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]any{"messages": []string{"try again"}, "success": false})
+			return
+		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.revoked = append(f.revoked, fmt.Sprint(body["slug"]))
+		writeJSON(w, map[string]any{"success": true})
+	case "/v3/auth/revoke":
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.revokedByToken = append(f.revokedByToken, fmt.Sprint(body["token"]))
 		writeJSON(w, map[string]any{"success": true})
 	case "/v3/configs/config/secrets":
 		f.secretRequests = append(f.secretRequests, r.URL.RawQuery+" "+auth)

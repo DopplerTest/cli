@@ -18,18 +18,19 @@ package cmd
 
 import (
 	"encoding/json"
+	"github.com/DopplerHQ/cli/pkg/proxy"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/DopplerHQ/cli/pkg/proxy"
 )
 
 // runningProxy adds web/dev to a proxy in a new home folder, starts it, and waits for
+
 // the global link's env file.
+
 func runningProxy(t *testing.T) (home, apiURL string, link proxy.LinkEntry, address string) {
 	t.Helper()
 	api, server := newFakeDoppler(t)
@@ -248,5 +249,35 @@ func TestProxyEnvFindsASetupConfigRenamedInDoppler(t *testing.T) {
 	}
 	if len(api.tokenRequests) != 1 {
 		t.Fatalf("%d service tokens were created", len(api.tokenRequests))
+	}
+}
+
+func TestProxyEnvRetriesTheCleanupRecordsWhenItAddsAConfig(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-old", WorkplaceSlug: "wp-1", Project: "web", Config: "old", TokenSlug: "tok-old"}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(resolvedHome, "web-prd")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=prd", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	runCLIIn(t, home, dir, nil, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if strings.Join(api.revoked, ",") != "tok-old" {
+		t.Fatalf("revoked %v, want the kept token", api.revoked)
 	}
 }

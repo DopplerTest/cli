@@ -47,6 +47,8 @@ type ProxyState struct {
 	GlobalLink       string        `yaml:"global_link,omitempty"`
 	Configs          []ConfigEntry `yaml:"configs"`
 	Links            []LinkEntry   `yaml:"links"`
+	// Cleanup are the service tokens that could not be revoked yet.
+	Cleanup []CleanupEntry `yaml:"cleanup,omitempty"`
 }
 
 // ConfigEntry is one Doppler config added to the proxy. ID is the config's ID in
@@ -67,6 +69,23 @@ type ConfigEntry struct {
 // Label is how the config is named to a person.
 func (c ConfigEntry) Label() string {
 	return c.Project + "/" + c.Config
+}
+
+// CleanupEntry is a service token the proxy no longer uses that is still live in
+// Doppler. It stays until a revoke succeeds. TokenFile, when set, holds the token
+// itself, which a revoke from outside the token's workplace needs.
+type CleanupEntry struct {
+	ConfigID      string `yaml:"config_id" json:"config_id"`
+	WorkplaceSlug string `yaml:"workplace_slug" json:"workplace_slug"`
+	Project       string `yaml:"project" json:"project"`
+	Config        string `yaml:"config" json:"config"`
+	TokenSlug     string `yaml:"token_slug" json:"token_slug"`
+	TokenFile     string `yaml:"token_file,omitempty" json:"-"`
+}
+
+// CleanupTokenPath is where the token of a cleanup record is kept until it is revoked.
+func CleanupTokenPath(tokenSlug string) string {
+	return filepath.Join(Root(), "cleanup", tokenSlug)
 }
 
 // LinkEntry is a client identity. Its placeholders are derived from ID, so ID never
@@ -181,6 +200,11 @@ func (s *ProxyState) validate() error {
 			return fmt.Errorf("config %s is listed twice", c.ID)
 		}
 		configs[c.ID] = true
+	}
+	for _, c := range s.Cleanup {
+		if c.TokenSlug == "" || strings.ContainsAny(c.TokenSlug, `/\`) || c.TokenSlug == "." || c.TokenSlug == ".." {
+			return fmt.Errorf("cleanup token slug %q is not valid", c.TokenSlug)
+		}
 	}
 	links := map[string]bool{}
 	for _, l := range s.Links {
