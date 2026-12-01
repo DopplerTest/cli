@@ -14,7 +14,7 @@ set -eu
 
 version="${1:-}"
 out="${2:-dist/preview}"
-name="doppler-beta"
+name="doppler"
 
 fail() { printf 'build-preview: %s\n' "$*" >&2; exit 1; }
 
