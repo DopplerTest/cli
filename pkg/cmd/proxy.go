@@ -40,8 +40,7 @@ import (
 )
 
 // proxyDataDir is where the proxy keeps its CA, agent env and audit log. It sits under
-// the CLI's own config dir, so a rebranded build keeps everything it owns in one place
-// and a --config-dir override moves the proxy state with it.
+// the CLI's own config dir, so a --config-dir override moves the proxy state with it.
 func proxyDataDir() string {
 	return filepath.Join(configuration.UserConfigDir, "proxy")
 }

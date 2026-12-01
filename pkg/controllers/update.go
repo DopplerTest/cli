@@ -61,7 +61,7 @@ func CheckUpdate(command string) (bool, models.VersionCheck) {
 		}
 	}
 
-	if !version.PerformVersionCheck || version.IsDevelopment() || version.IsRenamed() {
+	if !version.PerformVersionCheck || version.IsDevelopment() {
 		return false, models.VersionCheck{}
 	}
 
