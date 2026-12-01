@@ -459,7 +459,7 @@ func MergeBindingStubs(path string, names []string) ([]string, error) {
 	out = append(out, stubs...)
 	out = append(out, lines[at:]...)
 
-	if err := os.WriteFile(path, []byte(strings.Join(out, "\n")), 0o644); err != nil {
+	if err := WriteFileAtomic(path, []byte(strings.Join(out, "\n"))); err != nil {
 		return nil, err
 	}
 	return added, nil
@@ -593,7 +593,7 @@ func PruneBindingStubs(path string, names []string) ([]string, error) {
 			out = append(out, l)
 		}
 	}
-	if err := os.WriteFile(path, []byte(strings.Join(out, "\n")), 0o644); err != nil {
+	if err := WriteFileAtomic(path, []byte(strings.Join(out, "\n"))); err != nil {
 		return nil, err
 	}
 	return removed, nil

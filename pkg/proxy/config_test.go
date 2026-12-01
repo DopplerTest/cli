@@ -563,3 +563,25 @@ func TestSecretsWithoutBindingExemptsTheOtherHalfOfAPair(t *testing.T) {
 		t.Fatalf("SecretsWithoutBinding = %v, want only GITHUB_TOKEN", got)
 	}
 }
+
+func TestBindingStubWritesLeaveThePolicyFilePrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("bindings:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MergeBindingStubs(path, []string{"A_TOKEN"}); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+		t.Fatalf("after adding stubs the mode is %o", info.Mode().Perm())
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PruneBindingStubs(path, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+		t.Fatalf("after removing stubs the mode is %o", info.Mode().Perm())
+	}
+}
