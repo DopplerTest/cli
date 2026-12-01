@@ -202,24 +202,182 @@ func TestProxyEnvAddsTheDirectorysSetupConfig(t *testing.T) {
 	// system keychain.
 	run := runCLIIn(t, home, prdDir, nil, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
 	if run.code != 1 || !strings.Contains(run.stderr, "Added web/prd to the proxy") ||
-		!strings.Contains(run.stderr, "This directory is set up for web/prd, and the proxy serves web/dev. Run: ") ||
-		!strings.Contains(run.stderr, "proxy use web/prd, or pass --global") {
+		!strings.Contains(run.stderr, "Linked "+prdDir+" to web/prd, for its doppler setup") ||
+		!strings.Contains(run.stderr, "Proxy not running") {
 		t.Fatalf("proxy env in a web/prd directory exited %d: %s", run.code, run.stderr)
 	}
-	if _, ok := readState(t, home).FindConfig("cfg-web-prd"); !ok {
+	state := readState(t, home)
+	if _, ok := state.FindConfig("cfg-web-prd"); !ok {
 		t.Fatal("web/prd was not added")
 	}
-	if strings.Count(run.stderr, "\n") > 3 {
-		t.Errorf("more than the two expected lines on stderr: %q", run.stderr)
+	prdLink, ok := state.LinkAt(prdDir)
+	if !ok || prdLink.Config != "cfg-web-prd" {
+		t.Fatalf("links = %+v, want one for %s on cfg-web-prd", state.Links, prdDir)
+	}
+	if strings.Contains(run.stderr, "unlink") {
+		t.Errorf("the link message offers an unlink, which the next run would undo: %q", run.stderr)
+	}
+	if strings.Count(run.stderr, "\n") > 4 {
+		t.Errorf("more than the three expected lines on stderr: %q", run.stderr)
 	}
 
+	// A directory set up for the global link's config gets a link of its own too, so
+	// its processes hold placeholders no other directory's can use.
 	run = runCLI(t, home, "proxy", "env", "--dir", devDir, "--token", "dp.ct.login", "--api-host", server.URL)
-	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
-		t.Fatalf("proxy env for a web/dev directory exited %d, want the global link and the not-running error: %s", run.code, run.stderr)
+	if run.code != 1 || !strings.Contains(run.stderr, "Linked "+devDir+" to web/dev") || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("proxy env for a web/dev directory exited %d: %s", run.code, run.stderr)
 	}
-	run = runCLIIn(t, home, prdDir, nil, "proxy", "env", "--global")
-	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
-		t.Fatalf("proxy env --global exited %d: %s", run.code, run.stderr)
+	state = readState(t, home)
+	if devLink, ok := state.LinkAt(devDir); !ok || devLink.Config != "cfg-web-dev" || devLink.ID == state.GlobalLink {
+		t.Fatalf("links = %+v, want one for %s on cfg-web-dev", state.Links, devDir)
+	}
+
+	// A folder inside a set-up directory uses the directory's link, and --global the
+	// global link. Neither makes a link.
+	inside := filepath.Join(prdDir, "app")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"proxy", "env"}, {"proxy", "env", "--global"}} {
+		run = runCLIIn(t, home, inside, nil, args...)
+		if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "Linked") {
+			t.Fatalf("%v exited %d: %s", args, run.code, run.stderr)
+		}
+	}
+	if links := readState(t, home).Links; len(links) != 3 {
+		t.Fatalf("links = %+v, want the global link and the two directories'", links)
+	}
+}
+
+// A project and config from the environment can change from one command to the next,
+// so they make no link: the global link is used when it has that config, and
+// otherwise proxy env says how to link the directory.
+func TestProxyEnvMakesNoLinkForAnEnvironmentSetup(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	dir := linkedDir(t, "site")
+	run := runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=dev"}, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "Linked") {
+		t.Fatalf("proxy env with the global link's config exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	if _, ok := state.FindConfig("cfg-web-prd"); !ok || len(state.Links) != 1 {
+		t.Fatalf("configs = %+v, links = %+v, want web/prd added and only the global link", state.Configs, state.Links)
+	}
+}
+
+// A first run in a folder inside a set-up directory links the set-up directory, so
+// every folder in it shares one link.
+func TestProxyEnvLinksTheFolderTheSetupWasSavedFor(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	dir := linkedDir(t, "site")
+	inside := filepath.Join(dir, "app")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=dev", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLIIn(t, home, inside, nil, "proxy", "env"); !strings.Contains(run.stderr, "Linked "+dir+" to web/dev") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	if _, ok := readState(t, home).LinkAt(dir); !ok {
+		t.Fatalf("links = %+v, want one for %s", readState(t, home).Links, dir)
+	}
+}
+
+// A directory whose doppler setup no longer names its link's config is told so, with
+// the commands that follow the setup, and keeps its link.
+func TestProxyEnvSaysWhenTheSetupAndTheLinkDiffer(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	dir := linkedDir(t, "site")
+	inside := filepath.Join(dir, "api")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=dev", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLIIn(t, home, dir, nil, "proxy", "env"); !strings.Contains(run.stderr, "Linked "+dir) || strings.Contains(run.stderr, "set up for") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	link, _ := readState(t, home).LinkAt(dir)
+
+	// The setup of the linked folder changes.
+	if run := runCLI(t, home, "configure", "set", "config=prd", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLIIn(t, home, dir, nil, "proxy", "env")
+	if !strings.Contains(run.stderr, "This directory is set up for web/prd, and the link of "+dir+" uses web/dev") ||
+		!strings.Contains(run.stderr, "proxy configs add -p web -c prd, then ") || !strings.Contains(run.stderr, "proxy use web/prd --link "+link.ID) {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+
+	// A folder inside it gets a setup of its own.
+	if run := addConfig(t, home, server.URL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "configure", "set", "config=dev", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=prd", "--scope", inside); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, inside, nil, "proxy", "env")
+	if !strings.Contains(run.stderr, "proxy link web/prd --dir "+inside) || strings.Contains(run.stderr, "configs add") {
+		t.Fatalf("proxy env in the inner folder exited %d: %s", run.code, run.stderr)
+	}
+	if links := readState(t, home).Links; len(links) != 2 {
+		t.Fatalf("links = %+v, want the global link and %s's, unchanged", links, dir)
+	}
+}
+
+// With the proxy running, proxy env in a set-up directory with no link adds its config,
+// links it, and prints that link's environment in the same call.
+func TestProxyEnvServesANewSetupLinkAtOnce(t *testing.T) {
+	home, apiURL, global, _ := runningProxy(t)
+	globalEnv := proxyEnvJSON(t, home, "--global")
+	dir := linkedDir(t, "web-prd")
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=prd", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLIIn(t, home, dir, nil, "proxy", "env", "--format", "json", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 || !strings.Contains(run.stderr, "Added web/prd") || !strings.Contains(run.stderr, "Linked "+dir) {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	var env map[string]string
+	if err := json.Unmarshal([]byte(run.stdout), &env); err != nil {
+		t.Fatalf("proxy env printed %q: %v", run.stdout, err)
+	}
+	link, ok := readState(t, home).LinkAt(dir)
+	if !ok || link.Config != "cfg-web-prd" {
+		t.Fatalf("links = %+v", readState(t, home).Links)
+	}
+	if !strings.Contains(env["HTTPS_PROXY"], link.Token) || strings.Contains(env["HTTPS_PROXY"], global.Token) {
+		t.Fatalf("HTTPS_PROXY = %q, want the new link's token", env["HTTPS_PROXY"])
+	}
+	if !strings.HasPrefix(env["GITHUB_TOKEN"], "dp.mask.") || env["GITHUB_TOKEN"] == globalEnv["GITHUB_TOKEN"] {
+		t.Fatalf("GITHUB_TOKEN = %q, global link's = %q, want a placeholder of the new link", env["GITHUB_TOKEN"], globalEnv["GITHUB_TOKEN"])
 	}
 }
 
@@ -245,7 +403,10 @@ func TestProxyEnvFindsASetupConfigRenamedInDoppler(t *testing.T) {
 	}
 	run := runCLIIn(t, home, dir, nil, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
 	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "already added") {
-		t.Fatalf("proxy env exited %d, want the global link and the not-running error: %s", run.code, run.stderr)
+		t.Fatalf("proxy env exited %d, want the not-running error: %s", run.code, run.stderr)
+	}
+	if link, ok := readState(t, home).LinkAt(dir); !ok || link.Config != "cfg-web-dev" {
+		t.Fatalf("links = %+v, want the directory linked to the config under its old name", readState(t, home).Links)
 	}
 	if len(api.tokenRequests) != 1 {
 		t.Fatalf("%d service tokens were created", len(api.tokenRequests))

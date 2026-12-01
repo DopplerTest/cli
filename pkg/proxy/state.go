@@ -309,7 +309,7 @@ func (s *ProxyState) LinkFor(dir string) (*LinkEntry, bool) {
 	var best *LinkEntry
 	for i := range s.Links {
 		l := &s.Links[i]
-		if l.Dir == "" || !dirHolds(l.Dir, dir) {
+		if l.Dir == "" || !DirHolds(l.Dir, dir) {
 			continue
 		}
 		if best == nil || len(l.Dir) > len(best.Dir) {
@@ -352,9 +352,9 @@ func (s *ProxyState) RemoveLink(id string) {
 	s.Links = slices.DeleteFunc(s.Links, func(l LinkEntry) bool { return l.ID == id })
 }
 
-// dirHolds reports whether dir is base or inside it, comparing whole path segments,
+// DirHolds reports whether dir is base or inside it, comparing whole path segments,
 // so /a/b holds /a/b/c and not /a/bc.
-func dirHolds(base, dir string) bool {
+func DirHolds(base, dir string) bool {
 	base = filepath.Clean(base)
 	dir = filepath.Clean(dir)
 	if base == dir {

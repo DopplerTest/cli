@@ -26,8 +26,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/configuration"
+	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -102,7 +104,7 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 	if !running {
 		utils.HandleError(fmt.Errorf("Proxy not running. Start it first: %s proxy start", hintProgram(cmd)))
 	}
-	data, err := os.ReadFile(proxy.LinkEnvPath(link.ID))
+	data, err := readLinkEnv(*link)
 	if errors.Is(err, os.ErrNotExist) {
 		utils.HandleError(fmt.Errorf("The proxy has not loaded %s yet. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
 	}
@@ -127,6 +129,27 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 	}
 	caPath, _ := cmd.Flags().GetString("ca-path")
 	return proxyRun{link: *link, entry: *entry, caPath: caPath, entries: entries, policy: policy, proxyURL: proxyURL}
+}
+
+// newLinkWait is how long after a link is made proxy env and proxy run wait for its env
+// file, which a running proxy writes once it has taken the new link.
+const newLinkWait = 10 * time.Second
+
+// readLinkEnv reads the env file of link. For a link made in the last newLinkWait, a
+// missing file is waited for, so a link made by proxy link or by this command is used
+// at once.
+func readLinkEnv(link proxy.LinkEntry) ([]byte, error) {
+	deadline := time.Now()
+	if created, err := time.Parse(time.RFC3339, link.CreatedAt); err == nil {
+		deadline = created.Add(newLinkWait)
+	}
+	for {
+		data, err := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
+			return data, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // withProxyHost puts host in place of the host of proxyURL and keeps its port and
@@ -198,7 +221,8 @@ func (r proxyRun) environ(base []string) []string {
 }
 
 // resolveProxyLink finds the link a process gets, in this order: --link, --global, the
-// link for the directory, the directory's doppler setup scope, the global link.
+// link for the directory, a new link for the directory's doppler setup scope, the
+// global link.
 func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *proxy.ConfigEntry) {
 	state, err := proxy.LoadState()
 	if err != nil {
@@ -223,20 +247,11 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 		return found(global)
 	}
 
-	dir, _ := cmd.Flags().GetString("dir")
-	if dir == "" {
-		dir, _ = os.Getwd()
+	flag, _ := cmd.Flags().GetString("dir")
+	dir, err := resolvedDirectory(flag)
+	if err != nil {
+		utils.HandleError(err)
 	}
-	dir, err = filepath.Abs(dir)
-	if err == nil {
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			dir = resolved
-		}
-	}
-	if link, ok := state.LinkFor(dir); ok {
-		return found(link)
-	}
-
 	if cmd.Flags().Changed("dir") {
 		if scope, err := configuration.NormalizeScope(dir); err == nil {
 			configuration.Scope = scope
@@ -244,6 +259,14 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 	}
 	localConfig := configuration.LocalConfig(cmd)
 	project, config := localConfig.EnclaveProject.Value, localConfig.EnclaveConfig.Value
+	scopeDir, setUp := setupScopeDir(localConfig, dir)
+	if link, ok := state.LinkFor(dir); ok {
+		if project != "" && config != "" {
+			warnSetupDiffers(cmd, state, *link, project, config, scopeDir, setUp)
+		}
+		return found(link)
+	}
+
 	if project != "" && config != "" {
 		scoped, err := state.ResolveConfig(project + "/" + config)
 		if err != nil && !errors.Is(err, proxy.ErrConfigNotAdded) {
@@ -256,7 +279,7 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 			var already *configAddedError
 			switch {
 			case errors.As(err, &already):
-				scoped, _ = state.FindConfig(already.Entry.ID)
+				scoped = &already.Entry
 			case err != nil:
 				utils.HandleError(err, fmt.Sprintf("unable to add %s/%s to the proxy", project, config))
 			default:
@@ -265,21 +288,108 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 				global, hasGlobal = state.FindLink(state.GlobalLink)
 			}
 		}
+		if setUp {
+			linked, link := linkSetupScope(*scoped, scopeDir, dir)
+			entry, _ := linked.FindConfig(link.Config)
+			return linked, link, entry
+		}
+		// A project and config from the environment, a flag or a setup of the whole
+		// machine can change from one command to the next, so they make no link.
 		if hasGlobal && global.Config == scoped.ID {
 			return found(global)
 		}
-		served := ""
-		if hasGlobal {
-			entry, _ := state.FindConfig(global.Config)
-			served = entry.Label()
-		}
-		utils.HandleError(fmt.Errorf("This directory is set up for %s, and the proxy serves %s. Run: %s proxy use %s, or pass --global", scoped.Label(), served, hintProgram(cmd), scoped.Label()))
+		utils.HandleError(fmt.Errorf("%s comes from the environment, a flag or a setup of the whole machine, not from a doppler setup of this directory, so no link is made for it. Run: %s proxy link %s, or pass --global", scoped.Label(), hintProgram(cmd), scoped.Label()))
 	}
 
 	if !hasGlobal {
 		utils.HandleError(noConfigAddedError(cmd))
 	}
 	return found(global)
+}
+
+// warnSetupDiffers says so when the project and config this directory is set up for
+// are not the config its link uses, since proxy run then reads another config than
+// doppler run does, and says how to follow the setup.
+func warnSetupDiffers(cmd *cobra.Command, state *proxy.ProxyState, link proxy.LinkEntry, project, config, scopeDir string, setUp bool) {
+	label := project + "/" + config
+	scoped, err := state.ResolveConfig(label)
+	if err == nil && scoped.ID == link.Config {
+		return
+	}
+	var steps []string
+	if err != nil {
+		steps = append(steps, fmt.Sprintf("%s proxy configs add -p %s -c %s", hintProgram(cmd), shellWord(project), shellWord(config)))
+	} else {
+		label = scoped.Label()
+	}
+	if setUp && len(scopeDir) > len(link.Dir) {
+		steps = append(steps, fmt.Sprintf("%s proxy link %s --dir %s", hintProgram(cmd), shellWord(label), shellWord(scopeDir)))
+	} else {
+		steps = append(steps, fmt.Sprintf("%s proxy use %s --link %s", hintProgram(cmd), shellWord(label), link.ID))
+	}
+	uses := link.Config
+	if entry, ok := state.FindConfig(link.Config); ok {
+		uses = entry.Label()
+	}
+	utils.LogWarning(fmt.Sprintf("This directory is set up for %s, and the link of %s uses %s. To follow the setup, run: %s", label, link.Dir, uses, strings.Join(steps, ", then ")))
+}
+
+// linkSetupScope links scopeDir, the folder whose doppler setup names entry, to entry,
+// and returns the state the link was saved in with the link dir now uses. Another
+// command may have linked dir meanwhile, and then its link is used.
+func linkSetupScope(entry proxy.ConfigEntry, scopeDir, dir string) (*proxy.ProxyState, *proxy.LinkEntry) {
+	var saved *proxy.ProxyState
+	var linkID string
+	made := false
+	err := proxy.WithWriteLock(func() error {
+		current, err := proxy.LoadState()
+		if err != nil {
+			return err
+		}
+		saved = current
+		if existing, ok := current.LinkFor(dir); ok {
+			linkID = existing.ID
+			return nil
+		}
+		if _, ok := current.FindConfig(entry.ID); !ok {
+			return fmt.Errorf("%s was removed from the proxy", entry.Label())
+		}
+		link, _, err := current.LinkDirectory(entry.ID, scopeDir, time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			return err
+		}
+		linkID, made = link.ID, true
+		return proxy.SaveState(current)
+	})
+	if err != nil {
+		utils.HandleError(err, fmt.Sprintf("unable to link %s to %s", scopeDir, entry.Label()))
+	}
+	if made {
+		utils.LogWarning(fmt.Sprintf("Linked %s to %s, for its doppler setup", scopeDir, entry.Label()))
+	}
+	link, _ := saved.FindLink(linkID)
+	return saved, link
+}
+
+// setupScopeDir returns the folder that a doppler setup holding dir was saved for, the
+// deeper of the project's and the config's, so every folder inside it gets one link.
+// It returns false when the project or config comes from the environment, a flag or a
+// setup of the whole machine.
+func setupScopeDir(localConfig models.ScopedOptions, dir string) (string, bool) {
+	scope := ""
+	for _, option := range []models.ScopedOption{localConfig.EnclaveProject, localConfig.EnclaveConfig} {
+		if option.Source != models.ConfigFileSource.String() || option.Scope == "" {
+			return "", false
+		}
+		if len(option.Scope) > len(scope) {
+			scope = option.Scope
+		}
+	}
+	resolved, err := resolvedDirectory(scope)
+	if err != nil || resolved == string(filepath.Separator) || !proxy.DirHolds(resolved, dir) {
+		return "", false
+	}
+	return resolved, true
 }
 
 func noConfigAddedError(cmd *cobra.Command) error {
