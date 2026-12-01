@@ -73,6 +73,12 @@ func (e *echoServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "ok")
 }
 
+func (e *echoServer) count() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.seen)
+}
+
 func (e *echoServer) last() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -153,6 +159,86 @@ func TestProxyEndToEnd(t *testing.T) {
 	}
 	if got := echo.last(); got != "Bearer ghp_prd_value" {
 		t.Fatalf("after proxy use the echo server received %q, want web/prd's real value", got)
+	}
+}
+
+// TestProxyEndToEndWithTwoLinkedDirectories links two directories to two configs with
+// the same secret name. A process in each gets its own config's value, and a
+// placeholder from one directory's env sent from the other is refused.
+func TestProxyEndToEndWithTwoLinkedDirectories(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+	api, apiServer := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev_value"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd_value"})
+
+	echo := &echoServer{}
+	upstream := httptest.NewTLSServer(echo)
+	t.Cleanup(upstream.Close)
+	caPath := filepath.Join(t.TempDir(), "upstream-ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(upstreamCAEnv, caPath)
+
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, apiServer.URL, "web", config, "--unbound", "trust-first-use"); run.code != 0 {
+			t.Fatalf("configs add web/%s exited %d: %s", config, run.code, run.stderr)
+		}
+	}
+	startProxy(t, home, freeAddress(t), "--engine", "e2e-upstream", "--allow-private-egress", "--api-host", apiServer.URL)
+	devDir, prdDir := linkedDir(t, "dev-site"), linkedDir(t, "prd-site")
+	devLink := linkJSON(t, home, "proxy", "link", "web/dev", "--dir", devDir)
+	prdLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", prdDir)
+
+	// send runs curl through proxy run in dir with token as the bearer, and returns the
+	// HTTP status curl got and the GITHUB_TOKEN the process was given.
+	send := func(dir, token string) (status, given string) {
+		t.Helper()
+		out := filepath.Join(t.TempDir(), "given")
+		run := runCLIIn(t, home, dir, nil, "proxy", "run", "--no-ca-trust", "--", "sh", "-c",
+			`printf %s "$GITHUB_TOKEN" > "$0" && curl -sS --noproxy "" -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${2:-$GITHUB_TOKEN}" "$1"`,
+			out, upstream.URL+"/repos", token)
+		if run.code != 0 {
+			t.Fatalf("proxy run -- curl in %s exited %d: %s %s", dir, run.code, run.stdout, run.stderr)
+		}
+		data, _ := os.ReadFile(out)
+		return strings.TrimSpace(run.stdout), string(data)
+	}
+
+	status, devToken := send(devDir, "")
+	if status != "200" || echo.last() != "Bearer ghp_dev_value" {
+		t.Fatalf("in the web/dev directory curl got %s and the echo server received %q", status, echo.last())
+	}
+	status, prdToken := send(prdDir, "")
+	if status != "200" || echo.last() != "Bearer ghp_prd_value" {
+		t.Fatalf("in the web/prd directory curl got %s and the echo server received %q", status, echo.last())
+	}
+	if !strings.HasPrefix(devToken, "dp.mask.") || !strings.HasPrefix(prdToken, "dp.mask.") || devToken == prdToken {
+		t.Fatalf("the directories were given %q and %q, want two different placeholders", devToken, prdToken)
+	}
+
+	seen := echo.count()
+	if status, _ := send(prdDir, devToken); status != "403" {
+		t.Fatalf("the web/dev placeholder sent from the web/prd directory got %s, want 403", status)
+	}
+	if echo.count() != seen {
+		t.Fatalf("the refused request reached the server with %q", echo.last())
+	}
+	var denied map[string]any
+	waitUntil(t, "a link_denied event", func() bool {
+		data, _ := os.ReadFile(filepath.Join(proxyRoot(home), "events.jsonl"))
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, `"type":"link_denied"`) && json.Unmarshal([]byte(line), &denied) == nil {
+				return true
+			}
+		}
+		return false
+	})
+	if denied["link"] != prdLink.ID || denied["placeholder_link"] != devLink.ID || denied["config"] != "cfg-web-prd" {
+		t.Fatalf("link_denied = %v, want the web/prd link refusing the web/dev link's placeholder", denied)
 	}
 }
 
