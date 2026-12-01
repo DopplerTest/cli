@@ -38,35 +38,19 @@ type Engine interface {
 	Start(ctx context.Context) error
 }
 
-// Options is what the CLI hands to an engine factory: the capabilities it
-// injects (today just the secret fetcher) plus operational settings. It grows
-// as engines need more, without changing the Engine contract.
+// Options is what the CLI hands to an engine factory.
 type Options struct {
-	ListenAddr       string
-	Secrets          agentproxy.SecretSource
-	DataDir          string
-	LogWriter        io.Writer
-	AgentEnvPath     string
-	PassthroughHosts []string
-	UpstreamProxy    string
-	// ProxyAuthToken is a per-run credential the CLI mints; the engine requires it
-	// from every client (as a Basic Proxy-Authorization) and embeds it in the agent
-	// env so standard clients send it automatically.
-	ProxyAuthToken string
-	// Binding authorizes each injection by destination. Nil means the engine's
-	// own default.
-	Binding agentproxy.BindingResolver
+	ListenAddr string
+	// MaskKey is the 32-byte key placeholders are derived from.
+	MaskKey []byte
+	// Policy is the policy at startup: the configs served and the links that connect.
+	Policy        agentproxy.Policy
+	DataDir       string
+	LogWriter     io.Writer
+	UpstreamProxy string
 	// AllowPrivateEgress lets the proxy connect to loopback and private-network
 	// addresses, for local development against a local upstream.
 	AllowPrivateEgress bool
-	// AllowProtocolUpgrades lets a WebSocket or other protocol upgrade through,
-	// after which its frames are not inspected.
-	AllowProtocolUpgrades bool
-	// Methods declares a non-static credential brokering method per secret name
-	// (OAuth2 client-credentials, AWS SigV4). Empty means every secret is static.
-	Methods map[string]agentproxy.MethodConfig
-	// PassByValue names the secrets written to the agent env as real values.
-	PassByValue []string
 }
 
 // Factory builds an Engine from Options.

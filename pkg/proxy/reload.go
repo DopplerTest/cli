@@ -19,68 +19,261 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/DopplerHQ/cli/pkg/models"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
 // Reloader is an engine that can take a change of policy while it runs. Restarting
-// the proxy instead would mint new masks and strand the ones a running agent holds.
+// the proxy instead would drop the first-use bindings and brokered tokens it holds.
 type Reloader interface {
-	Reload(agentproxy.Policy)
+	Reload(agentproxy.Policy) error
 }
 
-// PolicyFor is the part of cfg a running proxy can take without a restart, with the
-// --passthrough hosts added to the config's own.
-func PolicyFor(cfg *ProxyConfig, extraPassthrough []string) (agentproxy.Policy, error) {
+// PolicyBuilder turns proxy.yaml and the policy files into the policy the proxy
+// serves. It keeps one refreshing source for each config ID across builds, so a
+// rebuild does not throw away a config's snapshot.
+type PolicyBuilder struct {
+	// Base supplies the API host and TLS setting the configs are read with.
+	Base models.ScopedOptions
+	// ExtraPassthrough are the --passthrough hosts, added to proxy.yaml's.
+	ExtraPassthrough []string
+	// Logf reports a config that is left out, and the policy keys that are ignored.
+	Logf func(string, ...any)
+
+	mu      sync.Mutex
+	sources map[string]*servedSource
+	ignored map[string]string
+}
+
+type servedSource struct {
+	*agentproxy.RefreshingSource
+	inner ConfigSource
+}
+
+// PolicyFileError is a policy file that could not be loaded. Build still returns a
+// policy with that config left out and its link kept, so the link authenticates and
+// has no placeholders.
+type PolicyFileError struct {
+	Config ConfigEntry
+	Err    error
+}
+
+func (e *PolicyFileError) Error() string {
+	return fmt.Sprintf("config %s (%s) not added: %v", e.Config.ID, e.Config.Label(), e.Err)
+}
+
+func (e *PolicyFileError) Unwrap() error { return e.Err }
+
+// Build reads the state and returns the policy to serve: the global link and the
+// config it uses. With no global link the policy has no links, and the proxy refuses
+// every connection. An error other than a *PolicyFileError means no policy.
+func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
+	state, err := LoadState()
+	if err != nil {
+		return agentproxy.Policy{}, err
+	}
+	policy := agentproxy.Policy{
+		PassthroughHosts:      mergeHostLists(state.Passthrough, b.ExtraPassthrough),
+		AllowProtocolUpgrades: state.ProtocolUpgrades == "tunnel",
+	}
+	link, ok := state.FindLink(state.GlobalLink)
+	if !ok {
+		b.keepSources(nil)
+		return policy, nil
+	}
+	if err := os.MkdirAll(LinkDir(link.ID), 0o700); err != nil {
+		return agentproxy.Policy{}, err
+	}
+	policy.Links = []agentproxy.Link{{ID: link.ID, Token: link.Token, ConfigID: link.Config, EnvPath: LinkEnvPath(link.ID)}}
+
+	entry, _ := state.FindConfig(link.Config)
+	policyPath := ConfigPolicyPath(entry.ID)
+	// The config is still in proxy.yaml when its policy file fails to load, so its
+	// source and the snapshot in it are kept for when the file is fixed.
+	b.keepSources([]string{entry.ID})
+	cfg, ignored, err := LoadPolicyFile(policyPath)
+	if err != nil {
+		return policy, &PolicyFileError{Config: *entry, Err: err}
+	}
+	b.reportIgnored(policyPath, ignored)
 	binding, err := cfg.BindingResolver()
 	if err != nil {
-		return agentproxy.Policy{}, err
+		return policy, &PolicyFileError{Config: *entry, Err: err}
 	}
-	allowUpgrades, err := cfg.AllowProtocolUpgrades()
+	policy.Configs = []agentproxy.ConfigSet{{
+		ID:          entry.ID,
+		Label:       entry.Label(),
+		Secrets:     b.source(*entry),
+		Binding:     binding,
+		Methods:     cfg.MethodConfigs(),
+		PassByValue: cfg.PassByValue,
+	}}
+	return policy, nil
+}
+
+// reportIgnored logs the keys of a policy file that are not read, once for each
+// version of that list, so a save of the file does not repeat the lines.
+func (b *PolicyBuilder) reportIgnored(path string, ignored []string) {
+	b.mu.Lock()
+	if b.ignored == nil {
+		b.ignored = map[string]string{}
+	}
+	key := strings.Join(ignored, ",")
+	seen := b.ignored[path] == key
+	b.ignored[path] = key
+	b.mu.Unlock()
+	if seen {
+		return
+	}
+	for _, name := range ignored {
+		b.logf("agent-proxy: %s is not read from %s. Set it in %s", name, path, StatePath())
+	}
+}
+
+func (b *PolicyBuilder) source(entry ConfigEntry) *servedSource {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sources == nil {
+		b.sources = map[string]*servedSource{}
+	}
+	if s, ok := b.sources[entry.ID]; ok {
+		return s
+	}
+	inner := SourceForConfig(entry, b.Base)
+	s := &servedSource{
+		RefreshingSource: agentproxy.NewRefreshingSource(inner, agentproxy.RefreshOptions{Logf: b.Logf}),
+		inner:            inner,
+	}
+	b.sources[entry.ID] = s
+	return s
+}
+
+// keepSources drops the sources of configs no longer served.
+func (b *PolicyBuilder) keepSources(ids []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id := range b.sources {
+		keep := false
+		for _, k := range ids {
+			keep = keep || k == id
+		}
+		if !keep {
+			delete(b.sources, id)
+		}
+	}
+}
+
+// SyncStubs lists entry's secret names once, adds a binding stub for each new name
+// and removes the stubs of names that are gone. When Doppler reports new project or
+// config names, it records them in proxy.yaml.
+func (b *PolicyBuilder) SyncStubs(ctx context.Context, entry ConfigEntry) (added, removed []string, err error) {
+	src := b.source(entry)
+	names, err := src.List(ctx)
 	if err != nil {
-		return agentproxy.Policy{}, err
+		return nil, nil, err
 	}
-	return agentproxy.Policy{
-		Binding:               binding,
-		Methods:               cfg.MethodConfigs(),
-		PassthroughHosts:      MergePassthrough(cfg, extraPassthrough),
-		AllowProtocolUpgrades: allowUpgrades,
-	}, nil
+	err = WithWriteLock(func() error {
+		path := ConfigPolicyPath(entry.ID)
+		if added, err = MergeBindingStubs(path, names); err != nil {
+			return err
+		}
+		if removed, err = PruneBindingStubs(path, names); err != nil {
+			return err
+		}
+		project, config := src.inner.Names()
+		if project == "" || config == "" || (project == entry.Project && config == entry.Config) {
+			return nil
+		}
+		state, err := LoadState()
+		if err != nil {
+			return err
+		}
+		if c, ok := state.FindConfig(entry.ID); ok {
+			c.Project, c.Config = project, config
+			return SaveState(state)
+		}
+		return nil
+	})
+	return added, removed, err
 }
 
-// ConfigWatcher notices when the proxy config file changes, so a running proxy can
-// take what the user saved without a restart.
-type ConfigWatcher struct {
-	path string
-	last []byte // the contents last reported, as a config or as an error
-}
-
-// NewConfigWatcher watches path from its contents now, so only a later change is
-// reported.
-func NewConfigWatcher(path string) *ConfigWatcher {
-	data, _ := os.ReadFile(path)
-	return &ConfigWatcher{path: path, last: data}
-}
-
-// Check returns the config when the file's contents differ from the last ones it
-// reported, or the parse error when the new contents are not a valid config. Each
-// version of the file is reported once. A file that cannot be read or is blank is
-// not reported: an editor that replaces the file leaves it briefly missing or empty,
-// and the complete file follows.
-func (w *ConfigWatcher) Check() (*ProxyConfig, error) {
-	data, err := os.ReadFile(w.path)
-	if err != nil || bytes.Equal(data, w.last) || len(bytes.TrimSpace(data)) == 0 {
-		return nil, nil
+// ServedConfig is the config the global link uses, if there is one.
+func ServedConfig(state *ProxyState) (*ConfigEntry, bool) {
+	link, ok := state.FindLink(state.GlobalLink)
+	if !ok {
+		return nil, false
 	}
-	w.last = data
-	return parseProxyConfig(data)
+	return state.FindConfig(link.Config)
 }
 
-// Watch hands each change to the config to apply, or the reason the changed file was
-// not taken to fail, until ctx ends, checking every interval.
-func (w *ConfigWatcher) Watch(ctx context.Context, interval time.Duration, apply func(*ProxyConfig), fail func(error)) {
+// ServedFiles are the files a running proxy watches: proxy.yaml and the policy file
+// of the config it serves.
+func ServedFiles() []string {
+	files := []string{StatePath()}
+	if state, err := LoadState(); err == nil {
+		if entry, ok := ServedConfig(state); ok {
+			files = append(files, ConfigPolicyPath(entry.ID))
+		}
+	}
+	return files
+}
+
+func (b *PolicyBuilder) logf(format string, args ...any) {
+	if b.Logf != nil {
+		b.Logf(format, args...)
+	}
+}
+
+// FilesWatcher notices when one of a set of files changes, so a running proxy takes
+// what was saved without a restart.
+type FilesWatcher struct {
+	paths   func() []string
+	last    map[string][]byte
+	missing map[string]bool
+}
+
+// NewFilesWatcher watches the files paths returns, from their contents now, so only
+// a later change is reported. paths is called on each check, so the set can change.
+func NewFilesWatcher(paths func() []string) *FilesWatcher {
+	w := &FilesWatcher{paths: paths, last: map[string][]byte{}, missing: map[string]bool{}}
+	w.Check()
+	return w
+}
+
+// Check reports whether any watched file's contents differ from the last ones seen,
+// and names each watched file that has disappeared, once. A blank file is not a
+// change: an editor that replaces a file leaves it briefly empty.
+func (w *FilesWatcher) Check() (changed bool, gone []string) {
+	for _, path := range w.paths() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if _, seen := w.last[path]; seen && !w.missing[path] {
+				gone = append(gone, path)
+			}
+			w.missing[path] = true
+			continue
+		}
+		w.missing[path] = false
+		if len(bytes.TrimSpace(data)) == 0 {
+			continue
+		}
+		if last, seen := w.last[path]; !seen || !bytes.Equal(last, data) {
+			changed = changed || seen
+			w.last[path] = data
+		}
+	}
+	return changed, gone
+}
+
+// Watch calls change each time a watched file changes, and gone for a file that has
+// disappeared, until ctx ends, checking every interval.
+func (w *FilesWatcher) Watch(ctx context.Context, interval time.Duration, change func(), gone func(path string)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -88,12 +281,38 @@ func (w *ConfigWatcher) Watch(ctx context.Context, interval time.Duration, apply
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cfg, err := w.Check()
-			if err != nil {
-				fail(err)
-			} else if cfg != nil {
-				apply(cfg)
+			changed, missing := w.Check()
+			for _, path := range missing {
+				gone(path)
+			}
+			if changed {
+				change()
 			}
 		}
 	}
+}
+
+// ReloadOnChange is what a running proxy does when a watched file changes: it builds
+// the policy again and hands it to r. A state or policy file that does not load leaves
+// the running policy as it is and says why.
+func ReloadOnChange(r Reloader, b *PolicyBuilder, logf func(string, ...any)) func() {
+	return func() {
+		policy, err := b.Build()
+		if err != nil {
+			logf("agent-proxy: the policy was not reloaded: %v", err)
+			return
+		}
+		if err := r.Reload(policy); err != nil {
+			logf("agent-proxy: the policy was not reloaded: %v", err)
+		}
+	}
+}
+
+// LabelOf names a policy's served configs for a log line.
+func LabelOf(p agentproxy.Policy) string {
+	labels := make([]string, 0, len(p.Configs))
+	for _, c := range p.Configs {
+		labels = append(labels, c.Label)
+	}
+	return strings.Join(labels, ", ")
 }

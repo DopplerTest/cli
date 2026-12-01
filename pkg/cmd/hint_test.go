@@ -103,7 +103,7 @@ func TestHintProgramNamesTheCLITheWayItCanBeRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// With no project or config selected, proxy start stops with a hint to run setup.
 			home := t.TempDir()
-			child := exec.Command(tc.path, "proxy", "start", "--token", "dp.ct.test", "--config-dir", filepath.Join(home, ".doppler"))
+			child := exec.Command(tc.path, "proxy", "configs", "add", "--token", "dp.ct.test", "--config-dir", filepath.Join(home, ".doppler"))
 			child.Args[0] = tc.argv0
 			child.Dir = tc.workDir
 			child.Env = append(slices.DeleteFunc(os.Environ(), func(entry string) bool {
