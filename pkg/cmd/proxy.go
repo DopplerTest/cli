@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,8 +90,8 @@ var proxyCmd = &cobra.Command{
 var proxyStartCmd = &cobra.Command{
 	Use:   "start",
 	Short: "Start the proxy",
-	Long: `Start the one proxy. It serves the config the global link uses, which
-` + "`doppler proxy use`" + ` changes while it runs.`,
+	Long: `Start the one proxy. It serves every link, each with the config it uses, and
+takes a change to the links or to a config's policy while it runs.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		engineName, _ := cmd.Flags().GetString("engine")
@@ -166,22 +167,32 @@ var proxyStartCmd = &cobra.Command{
 		// the proxy starts is not missed.
 		watcher := proxy.NewFilesWatcher(proxy.ServedFiles)
 
-		if entry, ok := proxy.ServedConfig(state); ok {
-			added, removed, err := builder.SyncStubs(ctx, *entry)
-			if err != nil {
-				logger.Printf("agent-proxy: unable to list the secrets of %s: %v", entry.Label(), err)
-			}
-			if len(added) > 0 {
-				logger.Printf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
-			}
-			if len(removed) > 0 {
-				logger.Printf("agent-proxy: removed stale binding stubs for %s: %s", entry.Label(), strings.Join(removed, ", "))
-			}
+		// Each config's names are listed at the same time, so a slow API delays the start
+		// by one listing, not one for each config.
+		var syncs sync.WaitGroup
+		for _, entry := range proxy.ServedConfigs(state) {
+			syncs.Add(1)
+			go func() {
+				defer syncs.Done()
+				added, removed, err := builder.SyncStubs(ctx, entry)
+				if err != nil {
+					logger.Printf("agent-proxy: unable to list the secrets of %s: %v", entry.Label(), err)
+				}
+				if len(added) > 0 {
+					logger.Printf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
+				}
+				if len(removed) > 0 {
+					logger.Printf("agent-proxy: removed stale binding stubs for %s: %s", entry.Label(), strings.Join(removed, ", "))
+				}
+			}()
 		}
+		syncs.Wait()
 		policy, err := builder.Build()
-		var fileErr *proxy.PolicyFileError
-		if errors.As(err, &fileErr) {
-			logger.Printf("agent-proxy: %v", fileErr)
+		var fileErrs proxy.PolicyFileErrors
+		if errors.As(err, &fileErrs) {
+			for _, fileErr := range fileErrs {
+				logger.Printf("agent-proxy: %v", fileErr)
+			}
 		} else if err != nil {
 			utils.HandleError(err, "unable to load the proxy state")
 		}

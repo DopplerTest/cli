@@ -19,6 +19,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -83,6 +84,35 @@ func TestBuildServesTheGlobalLinksConfig(t *testing.T) {
 	}
 	if info, err := os.Stat(LinkDir(s.GlobalLink)); err != nil || info.Mode().Perm() != 0o700 {
 		t.Errorf("link folder: %v, %v", info, err)
+	}
+}
+
+// Every link is served, with every config a link uses, and a config no link uses is not.
+func TestBuildServesEveryLinkAndTheConfigsTheyUse(t *testing.T) {
+	s := twoConfigState(t)
+	s.Configs = append(s.Configs, testConfig("cfg-c", "web", "stg"))
+	dirLink, err := s.NewLink("cfg-b", "/work/site", "now")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Links = append(s.Links, dirLink)
+	if err := SaveState(s); err != nil {
+		t.Fatal(err)
+	}
+	p, err := (&PolicyBuilder{}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Links) != 2 || p.Links[0].ID != s.GlobalLink || p.Links[0].ConfigID != "cfg-a" ||
+		p.Links[1].ID != dirLink.ID || p.Links[1].Token != dirLink.Token || p.Links[1].ConfigID != "cfg-b" || p.Links[1].EnvPath != LinkEnvPath(dirLink.ID) {
+		t.Fatalf("links = %+v", p.Links)
+	}
+	if len(p.Configs) != 2 || p.Configs[0].ID != "cfg-a" || p.Configs[1].ID != "cfg-b" || p.Configs[1].Label != "web/prd" {
+		t.Fatalf("configs = %+v, want cfg-a and cfg-b and not cfg-c, which no link uses", p.Configs)
+	}
+	files := ServedFiles()
+	if !slices.Contains(files, ConfigPolicyPath("cfg-b")) || !slices.Contains(files, ConfigTokenPath("cfg-b")) || slices.Contains(files, ConfigPolicyPath("cfg-c")) {
+		t.Fatalf("watched files = %v", files)
 	}
 }
 
@@ -184,7 +214,9 @@ func (f *fakeReloader) last() agentproxy.Policy {
 	return f.policies[len(f.policies)-1]
 }
 
-func watchState(t *testing.T, r Reloader, logf func(string, ...any)) {
+// watchState reloads r on each change of the served files, and returns the policy it
+// starts from.
+func watchState(t *testing.T, r Reloader, logf func(string, ...any)) agentproxy.Policy {
 	t.Helper()
 	b := &PolicyBuilder{}
 	w := NewFilesWatcher(ServedFiles)
@@ -195,6 +227,7 @@ func watchState(t *testing.T, r Reloader, logf func(string, ...any)) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go w.Watch(ctx, 5*time.Millisecond, ReloadOnChange(r, b, initial, logf), func(string) {})
+	return initial
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -224,26 +257,44 @@ func TestSavingTheStateReloadsThePolicy(t *testing.T) {
 	}
 }
 
-func TestABadPolicyFileLeavesTheRunningPolicy(t *testing.T) {
-	twoConfigState(t)
+// A policy file that does not load leaves its config served as before, and the rest
+// of the change still reaches the proxy.
+func TestABadPolicyFileLeavesItsConfigAsItIsServed(t *testing.T) {
+	s := twoConfigState(t)
 	r := &fakeReloader{}
 	var mu sync.Mutex
 	var logged []string
-	watchState(t, r, func(format string, args ...any) {
+	initial := watchState(t, r, func(format string, args ...any) {
 		mu.Lock()
-		logged = append(logged, format)
+		logged = append(logged, fmt.Sprintf(format, args...))
 		mu.Unlock()
 	})
 	if err := WriteFileAtomic(ConfigPolicyPath("cfg-a"), []byte("bindings:\n  GH:\n    - host: api.github.com\n      path: [/x]\n")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the refusal to be logged", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(logged) > 0
-	})
-	if r.count() != 0 {
-		t.Fatalf("the proxy was given %d policies from a file that does not load", r.count())
+	dirLink, err := s.NewLink("cfg-b", "/work/site", "now")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Links = append(s.Links, dirLink)
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a reload with the new link", func() bool { return r.count() > 0 && len(r.last().Links) == 2 })
+	p := r.last()
+	a, ok := configSetOf(p, "cfg-a")
+	if !ok || a.Binding != initial.Configs[0].Binding {
+		t.Fatalf("cfg-a = %+v, want it served with the binding it had", p.Configs)
+	}
+	if _, ok := configSetOf(p, "cfg-b"); !ok {
+		t.Fatalf("configs = %+v, want cfg-b, which the new link uses", p.Configs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(logged, func(line string) bool {
+		return strings.Contains(line, "cfg-a") && strings.Contains(line, "served as before")
+	}) {
+		t.Fatalf("logged %q", logged)
 	}
 }
 

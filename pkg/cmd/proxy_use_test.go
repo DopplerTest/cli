@@ -123,4 +123,25 @@ func TestProxyUseWarnsOfAConfigThatDoesNotLoad(t *testing.T) {
 	if run.code != 0 || !strings.Contains(run.stderr, "serves this link with no config") {
 		t.Fatalf("use exited %d: %s", run.code, run.stderr)
 	}
+
+	// A config another link uses is already served, so the proxy keeps its last rules.
+	state, err := proxy.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := state.NewLink("cfg-web-dev", "", "now")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Links = append(state.Links, other)
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath("cfg-web-dev"), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	run = runCLI(t, home, "proxy", "use", "web/dev")
+	if run.code != 0 || !strings.Contains(run.stderr, "with the rules it last loaded for web/dev") {
+		t.Fatalf("use of a config another link uses exited %d: %s", run.code, run.stderr)
+	}
 }

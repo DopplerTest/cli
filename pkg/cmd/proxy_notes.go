@@ -28,7 +28,7 @@ var proxyNotesCmd = &cobra.Command{
 	Use:   "notes",
 	Short: "Print what an agent needs to know about the proxy",
 	Long: `Print what an agent needs to know about placeholders and refused requests, with
-the hosts each secret of the served config may reach. Give it to an agent as
+the hosts each secret of the global link's config may reach. Give it to an agent as
 instructions. Nothing is added to an agent's command for you.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
@@ -37,7 +37,7 @@ instructions. Nothing is added to an agent's command for you.`,
 			utils.HandleError(err)
 		}
 		policy := &proxy.ProxyConfig{}
-		if entry, ok := proxy.ServedConfig(state); ok {
+		if entry, ok := proxy.GlobalConfig(state); ok {
 			loaded, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath(entry.ID))
 			if err != nil {
 				utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so these notes list no binding: %v", entry.Label(), err))

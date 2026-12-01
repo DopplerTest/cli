@@ -60,8 +60,8 @@ type servedSource struct {
 }
 
 // PolicyFileError is a policy file that could not be loaded. Build still returns a
-// policy with that config left out and its link kept, so the link authenticates and
-// has no placeholders.
+// policy with that config left out and its links kept, so the links authenticate and
+// have no placeholders.
 type PolicyFileError struct {
 	Config ConfigEntry
 	Err    error
@@ -73,9 +73,30 @@ func (e *PolicyFileError) Error() string {
 
 func (e *PolicyFileError) Unwrap() error { return e.Err }
 
-// Build reads the state and returns the policy to serve: the global link and the
-// config it uses. With no global link the policy has no links, and the proxy refuses
-// every connection. An error other than a *PolicyFileError means no policy.
+// PolicyFileErrors are the policy files one Build could not load, one for each config.
+type PolicyFileErrors []*PolicyFileError
+
+func (e PolicyFileErrors) Error() string {
+	texts := make([]string, len(e))
+	for i, err := range e {
+		texts[i] = err.Error()
+	}
+	return strings.Join(texts, "; ")
+}
+
+func (e PolicyFileErrors) Unwrap() []error {
+	errs := make([]error, len(e))
+	for i, err := range e {
+		errs[i] = err
+	}
+	return errs
+}
+
+// Build reads the state and returns the policy to serve: every link, and every config
+// a link uses. With no links the policy has none, and the proxy refuses every
+// connection. A config whose policy file does not load is left out and its links are
+// kept, and the error is a PolicyFileErrors that names each such config. Any other
+// error means no policy.
 func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
 	state, err := LoadState()
 	if err != nil {
@@ -85,44 +106,62 @@ func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
 		PassthroughHosts:      mergeHostLists(state.Passthrough, b.ExtraPassthrough),
 		AllowProtocolUpgrades: state.ProtocolUpgrades == "tunnel",
 	}
-	link, ok := state.FindLink(state.GlobalLink)
-	if !ok {
-		b.keepSources(nil)
-		return policy, nil
+	for _, link := range state.Links {
+		if err := os.MkdirAll(LinkDir(link.ID), 0o700); err != nil {
+			return agentproxy.Policy{}, err
+		}
+		policy.Links = append(policy.Links, agentproxy.Link{ID: link.ID, Token: link.Token, ConfigID: link.Config, EnvPath: LinkEnvPath(link.ID)})
 	}
-	if err := os.MkdirAll(LinkDir(link.ID), 0o700); err != nil {
-		return agentproxy.Policy{}, err
-	}
-	policy.Links = []agentproxy.Link{{ID: link.ID, Token: link.Token, ConfigID: link.Config, EnvPath: LinkEnvPath(link.ID)}}
 
-	entry, _ := state.FindConfig(link.Config)
-	policyPath := ConfigPolicyPath(entry.ID)
-	// The config is still in proxy.yaml when its policy file fails to load, so its
+	served := ServedConfigs(state)
+	ids := make([]string, len(served))
+	for i, entry := range served {
+		ids[i] = entry.ID
+	}
+	// A config is still in proxy.yaml when its policy file fails to load, so its
 	// source and the snapshot in it are kept for when the file is fixed.
-	b.keepSources([]string{entry.ID})
+	b.keepSources(ids)
+	var fileErrs PolicyFileErrors
+	for _, entry := range served {
+		set, err := b.configSet(entry)
+		if err != nil {
+			fileErrs = append(fileErrs, &PolicyFileError{Config: entry, Err: err})
+			continue
+		}
+		policy.Configs = append(policy.Configs, set)
+	}
+	if len(fileErrs) > 0 {
+		return policy, fileErrs
+	}
+	return policy, nil
+}
+
+// configSet is what the proxy serves for entry, built from its policy file.
+func (b *PolicyBuilder) configSet(entry ConfigEntry) (agentproxy.ConfigSet, error) {
+	policyPath := ConfigPolicyPath(entry.ID)
 	cfg, ignored, err := LoadPolicyFile(policyPath)
 	if err != nil {
-		return policy, &PolicyFileError{Config: *entry, Err: err}
+		return agentproxy.ConfigSet{}, err
 	}
 	b.reportIgnored(policyPath, ignored)
 	binding, err := cfg.BindingResolver()
 	if err != nil {
-		return policy, &PolicyFileError{Config: *entry, Err: err}
+		return agentproxy.ConfigSet{}, err
 	}
-	policy.Configs = []agentproxy.ConfigSet{{
+	set := agentproxy.ConfigSet{
 		ID:          entry.ID,
 		Label:       entry.Label(),
-		Secrets:     b.source(*entry),
+		Secrets:     b.source(entry),
 		Binding:     binding,
 		Methods:     cfg.MethodConfigs(),
 		PassByValue: cfg.PassByValue,
-	}}
+	}
 	// The config's service token, which its links get a DOPPLER_TOKEN placeholder for,
 	// honored only toward the API host the config is read from.
-	if token, apiHost := b.serviceToken(*entry); token != "" && apiHost != "" {
-		policy.Configs[0].ServiceToken, policy.Configs[0].APIHost = token, apiHost
+	if token, apiHost := b.serviceToken(entry); token != "" && apiHost != "" {
+		set.ServiceToken, set.APIHost = token, apiHost
 	}
-	return policy, nil
+	return set, nil
 }
 
 // reportIgnored logs the keys of a policy file that are not read, once for each
@@ -266,8 +305,8 @@ func syncStubNames(entry ConfigEntry, names []string, src ConfigSource) (added, 
 	return added, removed, err
 }
 
-// ServedConfig is the config the global link uses, if there is one.
-func ServedConfig(state *ProxyState) (*ConfigEntry, bool) {
+// GlobalConfig is the config the global link uses, if there is one.
+func GlobalConfig(state *ProxyState) (*ConfigEntry, bool) {
 	link, ok := state.FindLink(state.GlobalLink)
 	if !ok {
 		return nil, false
@@ -275,12 +314,24 @@ func ServedConfig(state *ProxyState) (*ConfigEntry, bool) {
 	return state.FindConfig(link.Config)
 }
 
+// ServedConfigs are the configs a running proxy serves: every config a link uses, in
+// the order proxy.yaml lists them. A config no link uses is not served.
+func ServedConfigs(state *ProxyState) []ConfigEntry {
+	var out []ConfigEntry
+	for _, c := range state.Configs {
+		if len(state.LinksFor(c.ID)) > 0 {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // ServedFiles are the files a running proxy watches: proxy.yaml, and the policy file
-// and the token file of the config it serves, so a rotated token reaches the proxy.
+// and the token file of each config it serves, so a rotated token reaches the proxy.
 func ServedFiles() []string {
 	files := []string{StatePath()}
 	if state, err := LoadState(); err == nil {
-		if entry, ok := ServedConfig(state); ok {
+		for _, entry := range ServedConfigs(state) {
 			files = append(files, ConfigPolicyPath(entry.ID), ConfigTokenPath(entry.ID))
 		}
 	}
@@ -358,35 +409,44 @@ func (w *FilesWatcher) Watch(ctx context.Context, interval time.Duration, change
 // ReloadOnChange is what a running proxy does when a watched file changes: it builds
 // the policy again and hands it to r. initial is the policy the proxy started with.
 //
-// A file that does not load leaves the running policy as it is and says why, with one
-// exception: when the link has moved to a config whose policy file does not load, the
-// link is served with no config, as proxy start does, so it never keeps the values of
-// the config it left.
+// A policy file that does not load leaves that config as the proxy serves it now, and
+// says why. A config the proxy does not serve yet, such as one a link has just moved
+// to, is left out, as proxy start does, so the link has no placeholders until the file
+// loads and never keeps the values of the config it left. Any other error leaves the
+// running policy as it is.
 func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, logf func(string, ...any)) func() {
-	served := servedConfigID(initial)
+	running := initial
 	return func() {
 		policy, err := b.Build()
-		var fileErr *PolicyFileError
-		if errors.As(err, &fileErr) && fileErr.Config.ID != served {
-			logf("agent-proxy: %v. The link is served with no config until the file loads", fileErr)
-		} else if err != nil {
+		var fileErrs PolicyFileErrors
+		if err != nil && !errors.As(err, &fileErrs) {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
 			return
+		}
+		for _, fileErr := range fileErrs {
+			if set, ok := configSetOf(running, fileErr.Config.ID); ok {
+				policy.Configs = append(policy.Configs, set)
+				logf("agent-proxy: %v. It is served as before until the file loads", fileErr)
+			} else {
+				logf("agent-proxy: %v. Its links are served with no config until the file loads", fileErr)
+			}
 		}
 		if err := r.Reload(policy); err != nil {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
 			return
 		}
-		served = servedConfigID(policy)
+		running = policy
 	}
 }
 
-// servedConfigID is the ID of the config a policy serves, or "" for none.
-func servedConfigID(p agentproxy.Policy) string {
-	if len(p.Configs) == 0 {
-		return ""
+// configSetOf returns the config with this ID in p.
+func configSetOf(p agentproxy.Policy, id string) (agentproxy.ConfigSet, bool) {
+	for _, c := range p.Configs {
+		if c.ID == id {
+			return c, true
+		}
 	}
-	return p.Configs[0].ID
+	return agentproxy.ConfigSet{}, false
 }
 
 // LabelOf names a policy's served configs for a log line.

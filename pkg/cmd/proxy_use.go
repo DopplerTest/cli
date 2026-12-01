@@ -68,7 +68,12 @@ running proxy serves the new config's values without a restart.`,
 			utils.HandleError(err)
 		}
 		if _, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath(entry.ID)); err != nil {
-			utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so a running proxy serves this link with no config until it does: %v", entry.Label(), err))
+			// A config another link uses is already served, and keeps its last rules.
+			served := "with no config"
+			if len(state.LinksFor(entry.ID)) > 1 {
+				served = "with the rules it last loaded for " + entry.Label() + ", or with no config if it has none,"
+			}
+			utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so a running proxy serves this link %s until it does: %v", entry.Label(), served, err))
 		}
 		if utils.OutputJSON {
 			printer.JSON(proxyConfigViewOf(state, entry))
