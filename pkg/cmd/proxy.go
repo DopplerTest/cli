@@ -143,7 +143,7 @@ var proxyStartCmd = &cobra.Command{
 		// this CLI's `setup` instead of failing later with a raw API error.
 		tokenIsConfigScoped := strings.HasPrefix(localConfig.Token.Value, "dp.st.")
 		if !tokenIsConfigScoped && (localConfig.EnclaveProject.Value == "" || localConfig.EnclaveConfig.Value == "") {
-			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s setup`, pass --project and --config, or use a scoped service token", hintProgram(cmd)))
+			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s setup`, or use a scoped service token", hintProgram(cmd)))
 		}
 
 		// Look up the requested engine in the registry. This indirection is the
@@ -174,10 +174,7 @@ var proxyStartCmd = &cobra.Command{
 		// Logs go to both the terminal and the log file.
 		// Load the user-editable proxy config (scaffolding it, pre-filled with the
 		// Anthropic passthrough, on first run). The --passthrough flag appends.
-		proxyConfigPath, _ := cmd.Flags().GetString("proxy-config")
-		if proxyConfigPath == "" {
-			proxyConfigPath = proxyConfigPathFor(cmd)
-		}
+		proxyConfigPath := proxyConfigPathFor(cmd)
 		if err := os.MkdirAll(filepath.Dir(proxyConfigPath), 0o700); err != nil {
 			utils.HandleError(err, "unable to create the proxy config directory")
 		}
@@ -399,20 +396,9 @@ func init() {
 	proxyStartCmd.Flags().String("engine", "masked-hash", "proxy engine to run")
 	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on. Overrides listen_address in the proxy config")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default <data-dir>/proxy.log)")
-	proxyStartCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml, scaffolded on first run)")
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, appended to the config's passthrough list")
 	proxyStartCmd.Flags().String("upstream-proxy", "", "chain the proxy's own outbound connections through another HTTP proxy (e.g. http://127.0.0.1:3128 in a devcontainer)")
 	proxyStartCmd.Flags().Bool("allow-private-egress", false, "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)")
-	// Project/config resolve from `doppler setup` scope by default; these flags
-	// override it (same behavior as `doppler run`).
-	proxyStartCmd.Flags().StringP("project", "p", "", "project (e.g. backend)")
-	if err := proxyStartCmd.RegisterFlagCompletionFunc("project", projectIDsValidArgs); err != nil {
-		utils.HandleError(err)
-	}
-	proxyStartCmd.Flags().StringP("config", "c", "", "config (e.g. dev)")
-	if err := proxyStartCmd.RegisterFlagCompletionFunc("config", configNamesValidArgs); err != nil {
-		utils.HandleError(err)
-	}
 	proxyBindingsCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml)")
 	proxyBindingsCmd.Flags().StringP("project", "p", "", "project (e.g. backend)")
 	proxyBindingsCmd.Flags().StringP("config", "c", "", "config (e.g. dev)")
