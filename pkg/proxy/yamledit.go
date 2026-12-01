@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 
+	agentproxy "github.com/DopplerTest/agent-proxy"
 	"gopkg.in/yaml.v3"
 )
 
@@ -66,6 +67,23 @@ func editYAMLFile(path string, edit func(root *yaml.Node) error, check func([]by
 		return err
 	}
 	return WriteFileAtomic(path, out.Bytes())
+}
+
+// editConfigPolicy edits the policy file of configID under the write lock, once it has
+// checked that the config is still added, so an edit that races configs remove does
+// not make the removed config's file again.
+func editConfigPolicy(configID string, edit func(root *yaml.Node) error) error {
+	path := ConfigPolicyPath(configID)
+	return WithWriteLock(func() error {
+		state, err := LoadState()
+		if err != nil {
+			return err
+		}
+		if _, ok := state.FindConfig(configID); !ok {
+			return fmt.Errorf("%s: %w", configID, ErrConfigNotAdded)
+		}
+		return editYAMLFile(path, edit, checkPolicy(path))
+	})
 }
 
 // mapValue returns the value of key in the mapping m, or nil.
@@ -133,6 +151,19 @@ func checkState(data []byte) error {
 	return err
 }
 
+func checkPolicy(path string) func([]byte) error {
+	return func(data []byte) error {
+		cfg, err := parseProxyConfig(data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if _, err := cfg.BindingResolver(); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		return nil
+	}
+}
+
 // StateSettings are the settings of proxy.yaml that settings set changes.
 var StateSettings = []string{"listen_address", "default_unbound", "passthrough"}
 
@@ -176,5 +207,112 @@ func SetStateSetting(key, value string) error {
 			setMapValue(root, key, node)
 			return nil
 		}, checkState)
+	})
+}
+
+// ruleNode is rule as a policy file writes it, with no empty list.
+func ruleNode(rule agentproxy.Rule) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapValue(m, "host", scalar(rule.Host))
+	if len(rule.Paths) > 0 {
+		setMapValue(m, "paths", sequence(rule.Paths))
+	}
+	if len(rule.Methods) > 0 {
+		setMapValue(m, "methods", sequence(rule.Methods))
+	}
+	return m
+}
+
+func sameRule(a, b agentproxy.Rule) bool {
+	upper := func(ms []string) []string {
+		out := make([]string, len(ms))
+		for i, m := range ms {
+			out[i] = strings.ToUpper(m)
+		}
+		slices.Sort(out)
+		return out
+	}
+	paths := func(ps []string) []string {
+		out := slices.Clone(ps)
+		slices.Sort(out)
+		return out
+	}
+	return a.Host == b.Host && slices.Equal(paths(a.Paths), paths(b.Paths)) && slices.Equal(upper(a.Methods), upper(b.Methods))
+}
+
+func checkRule(secret string, rule agentproxy.Rule) error {
+	if !ValidSecretName(secret) {
+		return fmt.Errorf("%q is not a secret name", secret)
+	}
+	if rule.Host == "" || strings.ContainsAny(rule.Host, "/: ") {
+		return fmt.Errorf("host must be a host name such as api.example.com or *.example.com, got %q", rule.Host)
+	}
+	return nil
+}
+
+// bindingsOf returns the bindings mapping of a policy file, making it when it is null.
+func bindingsOf(root *yaml.Node) *yaml.Node {
+	b := mapValue(root, "bindings")
+	if b == nil || b.Kind != yaml.MappingNode {
+		b = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapValue(root, "bindings", b)
+	}
+	return b
+}
+
+// AddBindingRule adds rule to secret's bindings in the policy file of configID. A rule
+// that is already there is not added twice.
+func AddBindingRule(configID, secret string, rule agentproxy.Rule) error {
+	if err := checkRule(secret, rule); err != nil {
+		return err
+	}
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		bindings := bindingsOf(root)
+		rules := mapValue(bindings, secret)
+		if rules == nil || rules.Kind != yaml.SequenceNode {
+			rules = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+			setMapValue(bindings, secret, rules)
+		}
+		for _, item := range rules.Content {
+			var existing agentproxy.Rule
+			if item.Decode(&existing) == nil && sameRule(existing, rule) {
+				return nil
+			}
+		}
+		rules.Content = append(rules.Content, ruleNode(rule))
+		return nil
+	})
+}
+
+// ErrNoSuchRule is RemoveBindingRule's error when no rule matches.
+var ErrNoSuchRule = errors.New("no such rule")
+
+// RemoveBindingRule removes each of secret's rules in the policy file of configID that
+// has rule's host, paths and methods. A secret left with no rule is removed.
+func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
+	if err := checkRule(secret, rule); err != nil {
+		return err
+	}
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		bindings := mapValue(root, "bindings")
+		var rules *yaml.Node
+		if bindings != nil && bindings.Kind == yaml.MappingNode {
+			rules = mapValue(bindings, secret)
+		}
+		if rules == nil || rules.Kind != yaml.SequenceNode {
+			return ErrNoSuchRule
+		}
+		before := len(rules.Content)
+		rules.Content = slices.DeleteFunc(rules.Content, func(item *yaml.Node) bool {
+			var existing agentproxy.Rule
+			return item.Decode(&existing) == nil && sameRule(existing, rule)
+		})
+		if len(rules.Content) == before {
+			return ErrNoSuchRule
+		}
+		if len(rules.Content) == 0 {
+			deleteMapValue(bindings, secret)
+		}
+		return nil
 	})
 }

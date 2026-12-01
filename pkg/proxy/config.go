@@ -77,19 +77,19 @@ type ConfigOverride struct {
 // It maps to agentproxy.MethodConfig.
 type CredentialMethod struct {
 	// Kind: "static" (default), "oauth2_client_credentials", or "aws_sigv4".
-	Kind string `yaml:"kind"`
+	Kind string `yaml:"kind" json:"kind,omitempty"`
 
 	// OAuth2 client-credentials (kind: oauth2_client_credentials). The secret's value
 	// is the client secret; the proxy exchanges it for a bearer and injects that.
-	TokenURL string   `yaml:"token_url"`
-	ClientID string   `yaml:"client_id"`
-	Scopes   []string `yaml:"scopes"`
+	TokenURL string   `yaml:"token_url" json:"token_url,omitempty"`
+	ClientID string   `yaml:"client_id" json:"client_id,omitempty"`
+	Scopes   []string `yaml:"scopes" json:"scopes,omitempty"`
 
 	// AWS SigV4 (kind: aws_sigv4). The secret is the AWS secret access key; access_key_id
 	// names the secret holding the access key id. Region defaults to us-east-1.
-	Service     string `yaml:"service"`
-	Region      string `yaml:"region"`
-	AccessKeyID string `yaml:"access_key_id"`
+	Service     string `yaml:"service" json:"service,omitempty"`
+	Region      string `yaml:"region" json:"region,omitempty"`
+	AccessKeyID string `yaml:"access_key_id" json:"access_key_id,omitempty"`
 }
 
 // BindingResolver builds the resolver the proxy authorizes injection with.

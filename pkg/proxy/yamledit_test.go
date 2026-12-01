@@ -17,6 +17,8 @@ limitations under the License.
 package proxy
 
 import (
+	"errors"
+	agentproxy "github.com/DopplerTest/agent-proxy"
 	"os"
 	"strings"
 	"testing"
@@ -60,5 +62,107 @@ func TestSetStateSettingRefusesWhatItCannotRead(t *testing.T) {
 		if err := SetStateSetting(kv[0], kv[1]); err == nil {
 			t.Errorf("SetStateSetting(%s, %s) succeeded", kv[0], kv[1])
 		}
+	}
+}
+
+// policyWithEverything is a policy file with comments, an ignored key and a method,
+
+// which every edit must keep.
+
+const policyWithEverything = `# What the proxy may do with this config's secrets.
+bindings:
+  # GITHUB_TOKEN:
+  OTHER:
+    - host: api.other.com
+unbound: deny # the default
+binding_sync: false
+methods:
+  AWS_SECRET_ACCESS_KEY:
+    kind: aws_sigv4
+    region: us-west-2
+    access_key_id: AWS_ACCESS_KEY_ID
+`
+
+func policyFixture(t *testing.T) string {
+	t.Helper()
+	useTempHome(t)
+	state := NewState()
+	state.Configs = []ConfigEntry{testConfig("cfg-1", "web", "dev")}
+	if err := SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	path := ConfigPolicyPath("cfg-1")
+	if err := WriteFileAtomic(path, []byte(policyWithEverything)); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assertKept(t *testing.T, path string) {
+	t.Helper()
+	data, _ := os.ReadFile(path)
+	for _, want := range []string{"# What the proxy may do", "# the default", "binding_sync: false", "kind: aws_sigv4", "region: us-west-2", "api.other.com"} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("the policy file lost %q:\n%s", want, data)
+		}
+	}
+}
+
+func TestAddAndRemoveBindingRule(t *testing.T) {
+	path := policyFixture(t)
+	rule := agentproxy.Rule{Host: "api.github.com", Paths: []string{"/repos/**"}, Methods: []string{"GET"}}
+	for i := 0; i < 2; i++ {
+		if err := AddBindingRule("cfg-1", "GITHUB_TOKEN", rule); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg, _, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Bindings["GITHUB_TOKEN"]; len(got) != 1 || got[0].Host != "api.github.com" || got[0].Paths[0] != "/repos/**" {
+		t.Fatalf("GITHUB_TOKEN rules = %+v", got)
+	}
+	assertKept(t, path)
+
+	if err := RemoveBindingRule("cfg-1", "GITHUB_TOKEN", agentproxy.Rule{Host: "api.github.com", Methods: []string{"get"}, Paths: []string{"/repos/**"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ = LoadPolicyFile(path)
+	if _, ok := cfg.Bindings["GITHUB_TOKEN"]; ok {
+		t.Fatalf("GITHUB_TOKEN still has rules: %+v", cfg.Bindings)
+	}
+	if err := RemoveBindingRule("cfg-1", "GITHUB_TOKEN", rule); err != ErrNoSuchRule {
+		t.Fatalf("removing a rule that is gone: %v", err)
+	}
+	assertKept(t, path)
+
+	// The stub sync still reads a file these edits wrote.
+	if added, err := MergeBindingStubs(path, []string{"NEW_TOKEN"}); err != nil || len(added) != 1 {
+		t.Fatalf("MergeBindingStubs() = %v, %v", added, err)
+	}
+	if _, _, err := LoadPolicyFile(path); err != nil {
+		data, _ := os.ReadFile(path)
+		t.Fatalf("after the stub sync: %v\n%s", err, data)
+	}
+}
+
+func TestAddBindingRuleRefusesABadSecretOrHost(t *testing.T) {
+	policyFixture(t)
+	for _, c := range []struct{ secret, host string }{{"A-B", "api.x.com"}, {"A", ""}, {"A", "https://api.x.com"}, {"A", "api.x.com/path"}} {
+		if err := AddBindingRule("cfg-1", c.secret, agentproxy.Rule{Host: c.host}); err == nil {
+			t.Errorf("AddBindingRule(%q, %q) succeeded", c.secret, c.host)
+		}
+	}
+}
+
+func TestAPolicyEditForARemovedConfigMakesNoFile(t *testing.T) {
+	useTempHome(t)
+	err := AddBindingRule("cfg-gone", "A_TOKEN", agentproxy.Rule{Host: "api.example.com"})
+	if !errors.Is(err, ErrConfigNotAdded) {
+		t.Fatalf("AddBindingRule() for a config not added = %v", err)
+	}
+	if _, err := os.Stat(ConfigPolicyPath("cfg-gone")); !os.IsNotExist(err) {
+		t.Fatalf("a policy file was made for a removed config: %v", err)
 	}
 }
