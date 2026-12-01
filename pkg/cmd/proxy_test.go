@@ -337,3 +337,31 @@ func TestProxyStartWritesItsEvents(t *testing.T) {
 		t.Fatalf("proxy.log has no event lines:\n%s", humanLog)
 	}
 }
+
+func TestProxyEventsPrintsTheRunningProxysEvents(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	t.Setenv("HOME", home)
+	// An earlier run's event, which the current run's replay leaves out.
+	if err := proxy.WriteFileAtomic(proxy.EventsPath(), []byte(`{"v":1,"seq":1,"ts":"2026-11-30T00:00:00.000000Z","run":"r_00000000","type":"proxy_stopped"}`+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	info, _, _ := proxy.ReadLock()
+	var out string
+	waitUntil(t, "proxy events to print config_added", func() bool {
+		run := runCLI(t, home, "proxy", "events", "--json")
+		out = run.stdout
+		return run.code == 0 && strings.Contains(out, `"type":"config_added"`)
+	})
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev["run"] != info.Run {
+			t.Errorf("proxy events printed %q, want only run %s", line, info.Run)
+		}
+	}
+}
