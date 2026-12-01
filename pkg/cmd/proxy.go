@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/configuration"
+	"github.com/DopplerHQ/cli/pkg/printer"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	"github.com/DopplerHQ/cli/pkg/version"
@@ -277,6 +278,92 @@ var proxyStartCmd = &cobra.Command{
 	},
 }
 
+var proxyStopCmd = &cobra.Command{
+	Use:   "stop",
+	Short: "Stop the running proxy",
+	Args:  cobra.NoArgs,
+	Run: func(cmd *cobra.Command, args []string) {
+		info, running, err := proxy.ReadLock()
+		if err != nil {
+			utils.HandleError(err, "unable to read the proxy lock")
+		}
+		if !running {
+			utils.Print("Proxy not running")
+			return
+		}
+		if info.PID == 0 {
+			utils.HandleError(fmt.Errorf("the proxy lock at %s is held but names no process", proxy.RunLockPath()))
+		}
+		process, err := os.FindProcess(info.PID)
+		if err == nil {
+			err = process.Signal(syscall.SIGTERM)
+		}
+		if err != nil {
+			utils.HandleError(err, fmt.Sprintf("unable to stop the proxy (PID %d)", info.PID))
+		}
+		if !proxy.WaitForUnlock(proxyStopTimeout) {
+			utils.HandleError(fmt.Errorf("the proxy (PID %d) is still running after %s", info.PID, proxyStopTimeout))
+		}
+		utils.Print(fmt.Sprintf("Stopped the proxy on %s", info.ListenAddress))
+	},
+}
+
+// proxyStopTimeout is how long proxy stop waits for the proxy to exit.
+const proxyStopTimeout = 10 * time.Second
+
+// proxyStatus is what proxy status --json prints. The app reads this shape.
+type proxyStatus struct {
+	Running        bool   `json:"running"`
+	PID            int    `json:"pid,omitempty"`
+	ListenAddress  string `json:"listen_address,omitempty"`
+	Version        string `json:"version,omitempty"`
+	StartedAt      string `json:"started_at,omitempty"`
+	Run            string `json:"run,omitempty"`
+	EventsPath     string `json:"events_path"`
+	StatePath      string `json:"state_path"`
+	GlobalLink     string `json:"global_link"`
+	DefaultUnbound string `json:"default_unbound"`
+}
+
+var proxyStatusCmd = &cobra.Command{
+	Use:   "status",
+	Short: "Show whether the proxy is running",
+	Args:  cobra.NoArgs,
+	Run: func(cmd *cobra.Command, args []string) {
+		info, running, err := proxy.ReadLock()
+		if err != nil {
+			utils.HandleError(err, "unable to read the proxy lock")
+		}
+		state, err := proxy.LoadState()
+		if err != nil {
+			utils.HandleError(err)
+		}
+		status := proxyStatus{
+			Running:        running,
+			EventsPath:     proxy.EventsPath(),
+			StatePath:      proxy.StatePath(),
+			GlobalLink:     state.GlobalLink,
+			DefaultUnbound: state.DefaultUnbound,
+		}
+		if status.DefaultUnbound == "" {
+			status.DefaultUnbound = "deny"
+		}
+		if running {
+			status.PID, status.ListenAddress, status.Version, status.StartedAt, status.Run = info.PID, info.ListenAddress, info.Version, info.StartedAt, info.Run
+		}
+		if utils.OutputJSON {
+			printer.JSON(status)
+			return
+		}
+		if running {
+			utils.Print(fmt.Sprintf("Proxy running on %s (PID %d, version %s, started %s)", status.ListenAddress, status.PID, status.Version, status.StartedAt))
+		} else {
+			utils.Print("Proxy not running")
+		}
+		utils.Print(fmt.Sprintf("State: %s", status.StatePath))
+	},
+}
+
 // ensureProxyState loads proxy.yaml, and writes it when it is missing so the user has
 // a file to edit.
 func ensureProxyState() (*proxy.ProxyState, error) {
@@ -332,5 +419,7 @@ func init() {
 
 	proxyCmd.AddCommand(proxyBindingsCmd)
 	proxyCmd.AddCommand(proxyStartCmd)
+	proxyCmd.AddCommand(proxyStopCmd)
+	proxyCmd.AddCommand(proxyStatusCmd)
 	rootCmd.AddCommand(proxyCmd)
 }

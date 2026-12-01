@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -196,5 +197,52 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestProxyStatusReportsTheRunningProxy(t *testing.T) {
+	home := t.TempDir()
+	run := runCLI(t, home, "proxy", "status", "--json")
+	var status map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &status); err != nil || run.code != 0 {
+		t.Fatalf("status exited %d: %s %s", run.code, run.stdout, run.stderr)
+	}
+	if status["running"] != false || status["default_unbound"] != "deny" || status["state_path"] != filepath.Join(proxyRoot(home), "proxy.yaml") {
+		t.Fatalf("status with no proxy = %v", status)
+	}
+
+	address := freeAddress(t)
+	child := startProxy(t, home, address)
+	run = runCLI(t, home, "proxy", "status", "--json")
+	status = nil
+	if err := json.Unmarshal([]byte(run.stdout), &status); err != nil || run.code != 0 {
+		t.Fatalf("status exited %d: %s %s", run.code, run.stdout, run.stderr)
+	}
+	if status["running"] != true || status["listen_address"] != address || status["pid"] != float64(child.Process.Pid) ||
+		!strings.HasPrefix(fmt.Sprint(status["run"]), "r_") || status["events_path"] != filepath.Join(proxyRoot(home), "events.jsonl") {
+		t.Fatalf("status with a proxy = %v", status)
+	}
+}
+
+func TestProxyStopStopsTheRunningProxy(t *testing.T) {
+	home := t.TempDir()
+	if run := runCLI(t, home, "proxy", "stop"); run.code != 0 || !strings.Contains(run.stdout, "not running") {
+		t.Fatalf("stop with no proxy exited %d: %s %s", run.code, run.stdout, run.stderr)
+	}
+	address := freeAddress(t)
+	child := startProxy(t, home, address)
+	exited := make(chan error, 1)
+	go func() { exited <- child.Wait() }()
+	if run := runCLI(t, home, "proxy", "stop"); run.code != 0 {
+		t.Fatalf("stop exited %d: %s", run.code, run.stderr)
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proxy did not exit")
+	}
+	t.Setenv("HOME", home)
+	if _, running, err := proxy.ReadLock(); err != nil || running {
+		t.Fatalf("after stop the lock is held: %v, %v", running, err)
 	}
 }
