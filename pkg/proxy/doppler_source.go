@@ -46,11 +46,6 @@ type dopplerSource struct {
 	name    string
 }
 
-// NewDopplerSource returns a SecretSource backed by the resolved CLI config.
-func NewDopplerSource(config models.ScopedOptions) agentproxy.SecretSource {
-	return &dopplerSource{config: config}
-}
-
 // ConfigSource is the secret source for one config added to the proxy.
 type ConfigSource interface {
 	agentproxy.SecretSource
