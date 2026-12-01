@@ -160,73 +160,57 @@ func writeCA(t *testing.T) (path, hash string) {
 	return path, fmt.Sprintf("%X", sha256.Sum256(der))
 }
 
-// Every agent's CA has the same name, so the one to remove is named by its hash.
-func TestKeychainForgetCARemovesTheCAByItsHash(t *testing.T) {
-	caPath, hash := writeCA(t)
-	security := &fakeSecurity{results: map[string]fakeSecurityResult{
-		"login-keychain":   printedLoginKeychain,
-		"find-certificate": {output: "SHA-256 hash: " + strings.Repeat("0", 64) + "\nSHA-1 hash: 00\nSHA-256 hash: " + hash + "\nSHA-1 hash: 11\n"},
-	}}
-	announced := 0
+// certificateBlock is one certificate as `security find-certificate -a -Z` prints it.
+func certificateBlock(hash, name string) string {
+	return "SHA-256 hash: " + hash + "\nSHA-1 hash: 00\nkeychain: \"" + loginKeychainPath + "\"\nversion: 512\nclass: 0x80001000\nattributes:\n" +
+		"    \"alis\"<blob>=\"" + name + "\"\n    \"labl\"<blob>=\"" + name + "\"\n"
+}
 
-	removed, err := Keychain{GOOS: "darwin", Security: security.run}.ForgetCA(caPath, func() { announced++ })
-	if !removed || err != nil || announced != 1 {
-		t.Errorf("ForgetCA = %v, %v, announced %d times, want the CA removed and announced once", removed, err, announced)
+func TestKeychainUntrustCARemovesEveryCertificateWithTheName(t *testing.T) {
+	security := &fakeSecurity{results: map[string]fakeSecurityResult{
+		"login-keychain": printedLoginKeychain,
+		"find-certificate": {output: certificateBlock("AAAA", ProxyCAName) +
+			certificateBlock("BBBB", ProxyCAName+" (old)") + certificateBlock("CCCC", ProxyCAName)},
+	}}
+	removed, err := Keychain{GOOS: "darwin", Security: security.run}.UntrustCA(ProxyCAName)
+	if err != nil || !reflect.DeepEqual(removed, []string{"AAAA", "CCCC"}) {
+		t.Fatalf("UntrustCA() = %v, %v", removed, err)
 	}
 	want := [][]string{
 		{"login-keychain"},
-		{"find-certificate", "-a", "-Z", loginKeychainPath},
-		{"delete-certificate", "-Z", hash, "-t", loginKeychainPath},
+		{"find-certificate", "-a", "-c", ProxyCAName, "-Z", loginKeychainPath},
+		{"delete-certificate", "-Z", "AAAA", "-t", loginKeychainPath},
+		{"delete-certificate", "-Z", "CCCC", "-t", loginKeychainPath},
 	}
 	if !reflect.DeepEqual(security.calls, want) {
-		t.Errorf("the security tool was run with %q, want %q", security.calls, want)
+		t.Fatalf("the security tool was run with %q, want %q", security.calls, want)
 	}
 }
 
-func TestKeychainForgetCADoesNothingForACATheKeychainDoesNotHold(t *testing.T) {
-	caPath, _ := writeCA(t)
-	noLoginKeychain := fakeSecurityResult{output: "security: SecKeychainCopyLogin: The specified keychain could not be found.\n", err: errNotTrusted}
-	for _, tc := range []struct {
-		name          string
-		goos          string
-		caPath        string
-		loginKeychain fakeSecurityResult
-		calls         int
-	}{
-		{"another agent's CA is there", "darwin", caPath, printedLoginKeychain, 2},
-		{"the user has no login keychain", "darwin", caPath, noLoginKeychain, 1},
-		{"the proxy never wrote a CA", "darwin", filepath.Join(t.TempDir(), "ca.crt"), printedLoginKeychain, 0},
-		{"not macOS", "linux", caPath, printedLoginKeychain, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			security := &fakeSecurity{results: map[string]fakeSecurityResult{
-				"login-keychain":   tc.loginKeychain,
-				"find-certificate": {output: "SHA-256 hash: " + strings.Repeat("0", 64) + "\n"},
-			}}
-
-			removed, err := Keychain{GOOS: tc.goos, Security: security.run}.ForgetCA(tc.caPath, func() { t.Error("announced a removal, want none") })
-			if removed || err != nil || len(security.calls) != tc.calls {
-				t.Errorf("ForgetCA = %v, %v after %d calls %q, want nothing removed after %d", removed, err, len(security.calls), security.calls, tc.calls)
-			}
-			for _, call := range security.calls {
-				if call[0] == "delete-certificate" {
-					t.Errorf("the security tool was run with %q, want no certificate deleted", call)
-				}
-			}
-		})
-	}
-}
-
-func TestKeychainForgetCAReportsARemovalThatFailed(t *testing.T) {
-	caPath, hash := writeCA(t)
+func TestKeychainUntrustCAWithNoCertificateRemovesNothing(t *testing.T) {
 	security := &fakeSecurity{results: map[string]fakeSecurityResult{
-		"login-keychain":     printedLoginKeychain,
-		"find-certificate":   {output: "SHA-256 hash: " + hash + "\n"},
-		"delete-certificate": {output: "Unable to delete certificate matching \"" + hash + "\"\n", err: errNotTrusted},
+		"login-keychain":   printedLoginKeychain,
+		"find-certificate": {output: "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n", err: errNotTrusted},
 	}}
+	removed, err := Keychain{GOOS: "darwin", Security: security.run}.UntrustCA(ProxyCAName)
+	if err != nil || len(removed) != 0 {
+		t.Fatalf("UntrustCA() = %v, %v", removed, err)
+	}
+}
 
-	removed, err := Keychain{GOOS: "darwin", Security: security.run}.ForgetCA(caPath, func() {})
-	if removed || err == nil || !strings.Contains(err.Error(), "Unable to delete certificate") {
-		t.Errorf("ForgetCA = %v, %v, want nothing removed and what the tool printed", removed, err)
+func TestKeychainUntrustCAIsNotRunOffMacOS(t *testing.T) {
+	security := &fakeSecurity{}
+	if removed, err := (Keychain{GOOS: "linux", Security: security.run}).UntrustCA(ProxyCAName); err != nil || removed != nil || len(security.calls) != 0 {
+		t.Fatalf("UntrustCA() on linux = %v, %v, calls %v", removed, err, security.calls)
+	}
+}
+
+func TestKeychainUntrustCAReportsASearchThatFailed(t *testing.T) {
+	security := &fakeSecurity{results: map[string]fakeSecurityResult{
+		"login-keychain":   printedLoginKeychain,
+		"find-certificate": {err: errors.New("timed out")},
+	}}
+	if _, err := (Keychain{GOOS: "darwin", Security: security.run}).UntrustCA(ProxyCAName); err == nil {
+		t.Fatal("a search that failed with no output was taken for no certificate")
 	}
 }

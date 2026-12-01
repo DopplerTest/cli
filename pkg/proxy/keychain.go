@@ -17,11 +17,8 @@ limitations under the License.
 package proxy
 
 import (
-	"crypto/sha256"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 )
 
@@ -78,54 +75,6 @@ func (k Keychain) TrustCA(caPath string, trust CATrust) (bool, error) {
 	return true, nil
 }
 
-// CAFingerprint returns the SHA-256 hash of the certificate in the file, in the form
-// the security tool prints it and takes it: upper-case hex. It returns nothing for a
-// file that holds no certificate.
-func CAFingerprint(caPath string) string {
-	content, err := os.ReadFile(caPath) // #nosec G304
-	if err != nil {
-		return ""
-	}
-	certificate, _ := pem.Decode(content)
-	if certificate == nil {
-		return ""
-	}
-	return fmt.Sprintf("%X", sha256.Sum256(certificate.Bytes))
-}
-
-// ForgetCA removes the CA in the file from the login keychain, with the trust the user
-// gave it. It reports whether it removed the CA. The certificate is named by its hash,
-// since the CA of every agent has the same name. Off macOS, for a user with no login
-// keychain and for a CA the keychain does not hold, it does nothing and announces
-// nothing.
-func (k Keychain) ForgetCA(caPath string, announce func()) (bool, error) {
-	if k.GOOS != "darwin" {
-		return false, nil
-	}
-	hash := CAFingerprint(caPath)
-	if hash == "" {
-		return false, nil
-	}
-	// The tool finds no login keychain for a user who has none, such as one whose HOME
-	// is a directory made for a test. No run can have added the CA there.
-	keychain, err := k.loginKeychain()
-	if err != nil {
-		return false, nil
-	}
-	held, err := k.Security("find-certificate", "-a", "-Z", keychain)
-	if err != nil {
-		return false, securityError(err, held)
-	}
-	if !strings.Contains(string(held), "SHA-256 hash: "+hash) {
-		return false, nil
-	}
-	announce()
-	if output, err := k.Security("delete-certificate", "-Z", hash, "-t", keychain); err != nil {
-		return false, securityError(err, output)
-	}
-	return true, nil
-}
-
 // loginKeychain returns the path of the user's login keychain, which the tool prints in
 // quotes after some spaces.
 func (k Keychain) loginKeychain() (string, error) {
@@ -146,4 +95,43 @@ func securityError(err error, output []byte) error {
 		return fmt.Errorf("%w: %s", err, printed)
 	}
 	return err
+}
+
+// ProxyCAName is the common name of the CA the proxy makes.
+const ProxyCAName = "Doppler Agent Proxy CA"
+
+// UntrustCA removes every certificate named name from the login keychain, with the
+// trust settings it carries, and returns the SHA-256 hash of each one it removed. Every
+// copy goes, so a CA made again after its files were deleted is removed with the old.
+func (k Keychain) UntrustCA(name string) ([]string, error) {
+	if k.GOOS != "darwin" {
+		return nil, nil
+	}
+	keychain, err := k.loginKeychain()
+	if err != nil {
+		return nil, err
+	}
+	held, err := k.Security("find-certificate", "-a", "-c", name, "-Z", keychain)
+	if err != nil {
+		// The tool fails when no certificate has the name. Any other failure, such as a
+		// timeout, is not proof that the CA is gone.
+		if strings.Contains(string(held), "could not be found") {
+			return nil, nil
+		}
+		return nil, securityError(err, held)
+	}
+	var removed []string
+	for _, block := range strings.Split(string(held), "SHA-256 hash: ")[1:] {
+		hash, rest, _ := strings.Cut(block, "\n")
+		// -c matches part of a name, so only a certificate with exactly this name goes.
+		if !strings.Contains(rest, `"labl"<blob>="`+name+`"`) && !strings.Contains(rest, `"alis"<blob>="`+name+`"`) {
+			continue
+		}
+		hash = strings.TrimSpace(hash)
+		if output, err := k.Security("delete-certificate", "-Z", hash, "-t", keychain); err != nil {
+			return removed, securityError(err, output)
+		}
+		removed = append(removed, hash)
+	}
+	return removed, nil
 }
