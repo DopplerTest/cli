@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -211,6 +212,7 @@ func (s *ProxyState) validate() error {
 		}
 	}
 	links := map[string]bool{}
+	dirs := map[string]string{}
 	for _, l := range s.Links {
 		if !isLinkID(l.ID) {
 			return fmt.Errorf("link ID %q is not lnk_ and 8 hex characters", l.ID)
@@ -225,6 +227,16 @@ func (s *ProxyState) validate() error {
 		if !configs[l.Config] {
 			return fmt.Errorf("link %s uses config %q, which is not in configs", l.ID, l.Config)
 		}
+		if l.Dir == "" {
+			continue
+		}
+		if !filepath.IsAbs(l.Dir) {
+			return fmt.Errorf("link %s has the directory %q, which is not an absolute path", l.ID, l.Dir)
+		}
+		if other, taken := dirs[filepath.Clean(l.Dir)]; taken {
+			return fmt.Errorf("links %s and %s have the same directory %s", other, l.ID, l.Dir)
+		}
+		dirs[filepath.Clean(l.Dir)] = l.ID
 	}
 	if s.GlobalLink != "" && !links[s.GlobalLink] {
 		return fmt.Errorf("global_link %s is not in links", s.GlobalLink)
@@ -305,6 +317,39 @@ func (s *ProxyState) LinkFor(dir string) (*LinkEntry, bool) {
 		}
 	}
 	return best, best != nil
+}
+
+// LinkAt returns the link whose directory is dir itself.
+func (s *ProxyState) LinkAt(dir string) (*LinkEntry, bool) {
+	for i := range s.Links {
+		if s.Links[i].Dir != "" && filepath.Clean(s.Links[i].Dir) == filepath.Clean(dir) {
+			return &s.Links[i], true
+		}
+	}
+	return nil, false
+}
+
+// LinkDirectory gives dir a new link to configID, with an ID and token no link has had
+// in s. A directory has at most one link, so the link dir had before is removed and
+// returned.
+func (s *ProxyState) LinkDirectory(configID, dir, now string) (LinkEntry, *LinkEntry, error) {
+	link, err := s.NewLink(configID, dir, now)
+	if err != nil {
+		return LinkEntry{}, nil, err
+	}
+	var replaced *LinkEntry
+	if old, ok := s.LinkAt(dir); ok {
+		copied := *old
+		replaced = &copied
+		s.RemoveLink(old.ID)
+	}
+	s.Links = append(s.Links, link)
+	return link, replaced, nil
+}
+
+// RemoveLink removes the link with this ID.
+func (s *ProxyState) RemoveLink(id string) {
+	s.Links = slices.DeleteFunc(s.Links, func(l LinkEntry) bool { return l.ID == id })
 }
 
 // dirHolds reports whether dir is base or inside it, comparing whole path segments,
