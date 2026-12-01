@@ -22,6 +22,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/configuration"
 	"github.com/DopplerHQ/cli/pkg/http"
@@ -225,6 +226,92 @@ first.`,
 	},
 }
 
+var proxyConfigsRotateCmd = &cobra.Command{
+	Use:   "rotate <config>",
+	Short: "Give a config a new service token and revoke the old one",
+	Long: `Create a new read-only service token for a config, put it in place, and revoke the
+old one. A running proxy reads with the new token from its next refresh. Only a
+config from your login's workplace can be rotated.`,
+	Args: cobra.ExactArgs(1),
+	Run: func(cmd *cobra.Command, args []string) {
+		login := requireProxyLogin(cmd)
+		login.retryCleanup(false)
+		state, err := proxy.LoadState()
+		if err != nil {
+			utils.HandleError(err)
+		}
+		entry := *addedConfig(cmd, state, args[0])
+		if entry.WorkplaceSlug != login.workplace {
+			utils.HandleError(fmt.Errorf("%s is from workplace %s, and you are logged in to another. Log in to %s to rotate it", entry.Label(), entry.WorkplaceName, entry.WorkplaceName))
+		}
+
+		host, verifyTLS := login.options.APIHost.Value, utils.GetBool(login.options.VerifyTLS.Value, true)
+		hostname, _ := os.Hostname()
+		tokenName := fmt.Sprintf("agent-proxy %s/%s (%s)", entry.Project, entry.Config, hostname)
+		token, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login.options.Token.Value, entry.Project, entry.Config, tokenName, time.Time{}, "read")
+		if !apiErr.IsNil() {
+			utils.HandleError(apiErr.Unwrap(), "unable to create a service token for the proxy. "+apiErr.Message)
+		}
+		old := cleanupFor(entry)
+		var rotated *proxy.ProxyState
+		err = proxy.WithWriteLock(func() error {
+			state, err := proxy.LoadState()
+			if err != nil {
+				return err
+			}
+			current, err := state.ResolveConfig(entry.ID)
+			if err != nil {
+				return err
+			}
+			old = cleanupFor(*current)
+			tokenPath := proxy.ConfigTokenPath(entry.ID)
+			previous, err := os.ReadFile(tokenPath)
+			if err != nil {
+				return err
+			}
+			if err := proxy.WriteFileAtomic(tokenPath, []byte(token.Token+"\n")); err != nil {
+				return err
+			}
+			current.TokenSlug, current.TokenName, current.TokenExpiresAt = token.Slug, tokenName, token.ExpiresAt
+			rotated = state
+			if err := proxy.SaveState(state); err != nil {
+				// proxy.yaml still names the old token, so its file goes back too.
+				_ = proxy.WriteFileAtomic(tokenPath, previous)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			unused := proxy.CleanupEntry{WorkplaceSlug: login.workplace, Project: entry.Project, Config: entry.Config, TokenSlug: token.Slug}
+			if revokeErr := login.revoke(unused, false); revokeErr != nil {
+				err = fmt.Errorf("%w. The new service token %q could not be revoked, so delete it in Doppler", err, tokenName)
+			}
+			utils.HandleError(err)
+		}
+		if err := login.revoke(old, false); err != nil {
+			utils.LogWarning(fmt.Sprintf("The old service token of %s could not be revoked (%v). It is kept to try again.", entry.Label(), err))
+			keepErr := proxy.WithWriteLock(func() error {
+				state, err := proxy.LoadState()
+				if err != nil {
+					return err
+				}
+				state.Cleanup = append(state.Cleanup, old)
+				rotated = state
+				return proxy.SaveState(state)
+			})
+			if keepErr != nil {
+				utils.HandleError(keepErr)
+			}
+		}
+		current, _ := rotated.FindConfig(entry.ID)
+		if utils.OutputJSON {
+			printer.JSON(proxyConfigViewOf(rotated, *current))
+			return
+		}
+		utils.Print(fmt.Sprintf("Rotated the service token of %s", entry.Label()))
+	},
+}
+
 // refuseRemovingTheServedConfig refuses to remove the global link's config while
 // another config could take its place, so the link is moved on purpose.
 func refuseRemovingTheServedConfig(cmd *cobra.Command, state *proxy.ProxyState, entry proxy.ConfigEntry) error {
@@ -238,4 +325,5 @@ func refuseRemovingTheServedConfig(cmd *cobra.Command, state *proxy.ProxyState, 
 func init() {
 	proxyConfigsRemoveCmd.Flags().Bool("revoke-by-token", false, "revoke tokens from other workplaces now, which emails those configs' token managers")
 	proxyConfigsCmd.AddCommand(proxyConfigsRemoveCmd)
+	proxyConfigsCmd.AddCommand(proxyConfigsRotateCmd)
 }

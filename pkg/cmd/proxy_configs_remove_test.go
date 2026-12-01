@@ -37,6 +37,7 @@ func twoAddedConfigs(t *testing.T) (*fakeDoppler, string, string) {
 			t.Fatalf("configs add web/%s exited %d: %s", config, run.code, run.stderr)
 		}
 	}
+	t.Setenv("HOME", home)
 	return api, server.URL, home
 }
 
@@ -167,5 +168,63 @@ func TestConfigsRemoveOfAnotherWorkplacesConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-prd")); !os.IsNotExist(err) {
 		t.Fatalf("the kept token is still on disk: %v", err)
+	}
+}
+
+func TestConfigsRotateReplacesTheTokenAndRevokesTheOld(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	before, _ := os.ReadFile(proxy.ConfigTokenPath("cfg-web-dev"))
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL, "--json")
+	if run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	after, _ := os.ReadFile(proxy.ConfigTokenPath("cfg-web-dev"))
+	if string(after) == string(before) || !strings.HasPrefix(string(after), "dp.st.") {
+		t.Fatalf("token file before %q, after %q", before, after)
+	}
+	var printed map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" {
+		t.Fatalf("configs rotate printed %q: %v", run.stdout, err)
+	}
+	if strings.Contains(run.stdout, string(after)) || strings.Contains(run.stdout, "dp.st.") {
+		t.Fatal("configs rotate printed a token")
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-dev" {
+		t.Fatalf("revoked %v, want the old token", api.revoked)
+	}
+	if entry, _ := readState(t, home).FindConfig("cfg-web-dev"); entry.TokenSlug != "tok-cfg-web-dev-2" {
+		t.Fatalf("state token slug = %q", entry.TokenSlug)
+	}
+}
+
+func TestConfigsRotateRefusesAnotherWorkplacesConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	state := readState(t, home)
+	prd, _ := state.FindConfig("cfg-web-prd")
+	prd.WorkplaceSlug, prd.WorkplaceName = "wp-2", "Other"
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	created := len(api.tokenRequests)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code == 0 || !strings.Contains(run.stderr, "Log in to Other") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != created {
+		t.Fatal("a token was created for a config of another workplace")
+	}
+}
+
+func TestConfigsRotateKeepsAnOldTokenItCouldNotRevoke(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	api.failRevoke = true
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	entry, _ := state.FindConfig("cfg-web-dev")
+	if entry.TokenSlug != "tok-cfg-web-dev-2" || len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-dev" {
+		t.Fatalf("after rotate: token %q, cleanup %+v", entry.TokenSlug, state.Cleanup)
 	}
 }
