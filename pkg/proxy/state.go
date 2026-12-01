@@ -136,6 +136,10 @@ func ConfigPolicyPath(id string) string {
 func LinkDir(id string) string     { return filepath.Join(Root(), "links", id) }
 func LinkEnvPath(id string) string { return filepath.Join(LinkDir(id), "agent.env") }
 
+// ContainerBundlePath is the CA bundle proxy env --ca-path writes for a container to
+// mount. Its name stays the same as its contents change, so a mount keeps working.
+func ContainerBundlePath(id string) string { return filepath.Join(LinkDir(id), "ca-bundle.crt") }
+
 // LoadState reads proxy.yaml. A missing file is a machine with no config yet, not an
 // error. An unknown key fails the load, so a typo is reported and not ignored.
 func LoadState() (*ProxyState, error) {

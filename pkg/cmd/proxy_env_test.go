@@ -281,3 +281,49 @@ func TestProxyEnvRetriesTheCleanupRecordsWhenItAddsAConfig(t *testing.T) {
 		t.Fatalf("revoked %v, want the kept token", api.revoked)
 	}
 }
+
+func TestProxyEnvCAPathWritesTheWholeBundleToMount(t *testing.T) {
+	home, _, link, _ := runningProxy(t)
+	run := runCLI(t, home, "proxy", "env", "--format", "json", "--ca-path", "/run/doppler/ca.pem")
+	if run.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	bundle := proxy.ContainerBundlePath(link.ID)
+	if !strings.Contains(run.stderr, "Mount "+bundle+" at /run/doppler/ca.pem") {
+		t.Fatalf("proxy env did not say what to mount: %s", run.stderr)
+	}
+	data, err := os.ReadFile(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyCA, _ := os.ReadFile(filepath.Join(proxyRoot(home), "ca.crt"))
+	if !strings.Contains(string(data), strings.TrimSpace(string(proxyCA))) {
+		t.Fatal("the bundle does not hold the proxy's CA")
+	}
+	if n := strings.Count(string(data), "BEGIN CERTIFICATE"); n < 2 {
+		t.Fatalf("the bundle holds %d certificate, want this machine's roots too", n)
+	}
+	if info, _ := os.Stat(bundle); info.Mode().Perm() != 0o600 {
+		t.Fatalf("bundle mode %o", info.Mode().Perm())
+	}
+}
+
+func TestProxyEnvCAPathBundleHoldsTheUsersNodeRoots(t *testing.T) {
+	home, _, link, _ := runningProxy(t)
+	corp := `-----BEGIN CERTIFICATE-----
+corp-root
+-----END CERTIFICATE-----
+`
+	corpPath := filepath.Join(t.TempDir(), "corp.pem")
+	if err := os.WriteFile(corpPath, []byte(corp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLIIn(t, home, home, []string{"NODE_EXTRA_CA_CERTS=" + corpPath}, "proxy", "env", "--format", "json", "--ca-path", "/run/doppler/ca.pem")
+	if run.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	data, _ := os.ReadFile(proxy.ContainerBundlePath(link.ID))
+	if !strings.Contains(string(data), "corp-root") {
+		t.Fatal("the bundle left out the user's NODE_EXTRA_CA_CERTS roots")
+	}
+}

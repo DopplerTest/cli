@@ -80,7 +80,7 @@ directory: the config its doppler setup scope names, or the global link.`,
 type proxyRun struct {
 	link     proxy.LinkEntry
 	entry    proxy.ConfigEntry
-	caPath   string // --ca-path, or "" for files written into the link's folder
+	caPath   string // --ca-path, the path a container finds the CA bundle at, or ""
 	entries  []string
 	policy   *proxy.ProxyConfig
 	proxyURL string
@@ -142,7 +142,8 @@ func withProxyHost(proxyURL, host string) string {
 }
 
 // environ is base with the proxy's variables added. It writes the CA files into the
-// link's folder, unless --ca-path says where the client finds the CA.
+// link's folder. With --ca-path it writes one bundle there for a container to mount at
+// that path, and points every CA variable at that path.
 func (r proxyRun) environ(base []string) []string {
 	caCert, err := os.ReadFile(agentproxy.CACertPath(proxy.Root()))
 	if err != nil {
@@ -166,6 +167,24 @@ func (r proxyRun) environ(base []string) []string {
 		files = append(files, proxy.CAFile{Path: agentproxy.CACertPath(proxy.Root()), Variables: []string{"NODE_EXTRA_CA_CERTS"}})
 	}
 	if r.caPath != "" {
+		// A client in a container sees only the one file at --ca-path, so it gets the
+		// whole bundle: this machine's roots, the user's own bundles and the proxy's
+		// CA. The container's own roots cannot be read from here.
+		bundle := proxy.ContainerBundlePath(r.link.ID)
+		content := files[0].Content
+		// Every variable names the one file, so the roots of the user's own
+		// NODE_EXTRA_CA_CERTS go into it too.
+		for _, f := range files[1:] {
+			content = append(content, f.Content...)
+		}
+		if err := proxy.WriteFileAtomic(bundle, content); err != nil {
+			utils.HandleError(err, "unable to write the CA bundle")
+		}
+		holds := "this machine's root certificates and the proxy's CA"
+		if strings.Count(string(content), "BEGIN CERTIFICATE") <= strings.Count(string(caCert), "BEGIN CERTIFICATE") {
+			holds = "only the proxy's CA, since no root certificates were found on this machine"
+		}
+		utils.LogWarning(fmt.Sprintf("Mount %s at %s. It holds %s.", bundle, r.caPath, holds))
 		for i := range files {
 			files[i].Path = r.caPath
 		}
@@ -278,6 +297,6 @@ func init() {
 	addProxyLinkFlags(proxyEnvCmd)
 	proxyEnvCmd.Flags().String("format", "env", "output format: env, docker or json")
 	proxyEnvCmd.Flags().String("proxy-host", "", "host the process reaches the proxy by, in place of the proxy's own")
-	proxyEnvCmd.Flags().String("ca-path", "", "path the process finds the proxy's CA at, for every CA variable")
+	proxyEnvCmd.Flags().String("ca-path", "", "path a container mounts the CA bundle at, which every CA variable then names")
 	proxyCmd.AddCommand(proxyEnvCmd)
 }
