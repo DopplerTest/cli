@@ -24,6 +24,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zalando/go-keyring"
 )
 
 // runCLIEnv tells this test binary to run as the CLI, so a test can start it by a path
@@ -31,6 +33,9 @@ import (
 const runCLIEnv = "DOPPLER_TEST_RUN_CLI"
 
 func TestMain(m *testing.M) {
+	// A token saved under a temporary home would go to the macOS keychain, which
+	// raises a dialog. The tests and the CLI they start use an in-memory keyring.
+	keyring.MockInit()
 	if os.Getenv(runCLIEnv) == "" {
 		os.Exit(m.Run())
 	}
