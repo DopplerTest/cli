@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -597,4 +599,76 @@ func PruneBindingStubs(path string, names []string) ([]string, error) {
 		return nil, err
 	}
 	return removed, nil
+}
+
+// policyTemplate is the policy file of a config added to the proxy. Every binding is
+// commented, so the config injects nothing until the user names a destination.
+const policyTemplate = `# What the proxy may do with this Doppler config's secrets.
+
+# The hosts each secret may be sent to.
+#
+#   EXAMPLE_TOKEN:
+#     - host: api.example.org
+#       paths: ["/v1/**"]
+#       methods: [GET, POST]
+bindings:
+
+# Destination policy for a secret with no binding above.
+#   deny              refuse the request at every host
+#   trust-first-use   allow the first host it reaches, then only that host
+unbound: {{unbound}}
+
+# Credentials the proxy exchanges or signs rather than injecting the stored value.
+# methods:
+#   EXAMPLE_TOKEN:
+#     kind: oauth2_client_credentials
+#     token_url: https://api.example.com/oauth/token
+#     client_id: <client id>
+#     scopes: [read]
+
+# Secrets handed to the agent as real values. Their host belongs in passthrough.
+# pass_by_value:
+#   - EXAMPLE_TOKEN
+`
+
+// ScaffoldPolicyFile writes a new policy file with unbound as its default for secrets
+// with no binding.
+func ScaffoldPolicyFile(path, unbound string) error {
+	if unbound != "deny" && unbound != "trust-first-use" {
+		return fmt.Errorf("unbound must be deny or trust-first-use, got %q", unbound)
+	}
+	return WriteFileAtomic(path, []byte(strings.Replace(policyTemplate, "{{unbound}}", unbound, 1)))
+}
+
+// LoadPolicyFile reads a config's policy file. An unknown key fails the load, so a
+// typo such as path: for paths: is reported and does not widen a rule. The keys that
+// belong in proxy.yaml or are no longer read are returned in ignored.
+func LoadPolicyFile(path string) (cfg *ProxyConfig, ignored []string, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg = &ProxyConfig{}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if _, err := cfg.BindingResolver(); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", path, err)
+	}
+	for key, set := range map[string]bool{
+		"listen_address":    cfg.ListenAddress != "",
+		"passthrough":       cfg.Passthrough != nil,
+		"protocol_upgrades": cfg.ProtocolUpgrades != "",
+		"config_overrides":  cfg.ConfigOverrides != nil,
+		"missing_bindings":  cfg.MissingBindings != "",
+		"binding_sync":      cfg.BindingSync != nil,
+	} {
+		if set {
+			ignored = append(ignored, key)
+		}
+	}
+	sort.Strings(ignored)
+	return cfg, ignored, nil
 }

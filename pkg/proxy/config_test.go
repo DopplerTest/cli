@@ -585,3 +585,31 @@ func TestBindingStubWritesLeaveThePolicyFilePrivate(t *testing.T) {
 		t.Fatalf("after removing stubs the mode is %o", info.Mode().Perm())
 	}
 }
+
+func TestLoadPolicyFileRefusesAnUnknownKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("bindings:\n  GITHUB_TOKEN:\n    - host: api.github.com\n      path: [\"/repos/**\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadPolicyFile(path); err == nil || !strings.Contains(err.Error(), "path") {
+		t.Fatalf("LoadPolicyFile() error = %v, want the unknown key named", err)
+	}
+}
+
+func TestLoadPolicyFileNamesTheKeysItIgnores(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := ScaffoldPolicyFile(path, "deny"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if err := os.WriteFile(path, append(data, []byte("listen_address: 0.0.0.0:1\nbinding_sync: false\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, ignored, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Unbound != "deny" || strings.Join(ignored, ",") != "binding_sync,listen_address" {
+		t.Fatalf("unbound = %q, ignored = %v", cfg.Unbound, ignored)
+	}
+}
