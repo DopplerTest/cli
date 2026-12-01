@@ -15,5 +15,21 @@ limitations under the License.
 */
 package version
 
+import "strconv"
+
 // PerformVersionCheck whether to check for new versions of the Doppler CLI
 var PerformVersionCheck = true
+
+// SelfUpdate is false in a build that something else keeps up to date, such as the copy
+// of the CLI inside the desktop app. Such a build has no update command and never checks
+// for a newer version. Only a value strconv.ParseBool reads as true keeps self-update on,
+// so a misspelt value turns it off. Set it at build time:
+//
+//	-ldflags "-X github.com/DopplerHQ/cli/pkg/version.SelfUpdate=false"
+var SelfUpdate = "true"
+
+// CanSelfUpdate reports whether this build may update itself.
+func CanSelfUpdate() bool {
+	selfUpdate, err := strconv.ParseBool(SelfUpdate)
+	return err == nil && selfUpdate
+}
