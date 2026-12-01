@@ -27,7 +27,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -40,74 +39,35 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// proxyDataDir is where the proxy keeps its CA, agent env and audit log. It sits under
-// the CLI's own config dir, so a --config-dir override moves the proxy state with it.
-func proxyDataDir() string {
-	return filepath.Join(configuration.UserConfigDir, "proxy")
-}
-
-// proxyConfigFileName is the user-editable proxy config inside the scope directory.
-const proxyConfigFileName = "config.yaml"
-
-// proxyScopeDir holds the proxy config for one scope. The CLI already resolves project
-// and config per directory, so the bindings governing those secrets are scoped the same
-// way rather than shared by every project on the machine.
-func proxyScopeDir(scope string) string {
-	clean := filepath.Clean(scope)
-	if clean == "." || clean == string(filepath.Separator) {
-		return proxyDataDir()
-	}
-	return filepath.Join(proxyDataDir(), strings.TrimPrefix(clean, string(filepath.Separator)))
-}
-
-// proxyConfigPathFor resolves the config path for the directory being worked in. It
-// deliberately uses --scope rather than the scope the token resolved from: a token
-// passed on the command line reports scope "/", so keying off that would give every
-// project on the machine one shared set of bindings.
-func proxyConfigPathFor(cmd *cobra.Command) string {
-	scope, err := utils.ParsePath(cmd.Flag("scope").Value.String())
-	if err != nil {
-		scope = "/"
-	}
-	return filepath.Join(proxyScopeDir(scope), proxyConfigFileName)
-}
-
-// proxyBindingsCmd adds a commented binding stub for every secret missing from the
-// config, and removes a stub for one that is gone. It is the on-demand form of
-// binding_sync, for a config that has sync turned off.
+// proxyBindingsCmd adds a commented binding stub for every secret missing from a
+// config's policy file, and removes the stub of one that is gone.
 var proxyBindingsCmd = &cobra.Command{
-	Use:   "bindings",
-	Short: "Sync the bindings section with the secrets in your Doppler config",
-	Args:  cobra.NoArgs,
+	Use:   "bindings <config>",
+	Short: "Sync a config's policy file with its secrets in Doppler",
+	Long: `Add a commented binding for every secret of the config that its policy file does
+not name yet, and remove the commented binding of a secret that is gone. The config
+is a config ID or <project>/<config>.`,
+	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
-		localConfig := configuration.LocalConfig(cmd)
-		tokenIsConfigScoped := strings.HasPrefix(localConfig.Token.Value, "dp.st.")
-		if !tokenIsConfigScoped && (localConfig.EnclaveProject.Value == "" || localConfig.EnclaveConfig.Value == "") {
-			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s setup`, pass --project and --config, or use a scoped service token", hintProgram(cmd)))
-		}
-
-		proxyConfigPath, _ := cmd.Flags().GetString("proxy-config")
-		if proxyConfigPath == "" {
-			proxyConfigPath = proxyConfigPathFor(cmd)
-		}
-		if _, err := os.Stat(proxyConfigPath); err != nil {
-			utils.HandleError(fmt.Errorf("proxy config not found (%s). Run `%s proxy start` first", proxyConfigPath, hintProgram(cmd)))
-		}
-
-		names, err := proxy.NewDopplerSource(localConfig).List(context.Background())
+		state, err := proxy.LoadState()
 		if err != nil {
-			utils.HandleError(err, "unable to list secrets")
+			utils.HandleError(err)
 		}
-		added, err := proxy.MergeBindingStubs(proxyConfigPath, names)
-		if err != nil {
-			utils.HandleError(err, "unable to add binding stubs")
+		entry, err := state.ResolveConfig(args[0])
+		if errors.Is(err, proxy.ErrConfigNotAdded) {
+			utils.HandleError(fmt.Errorf("%s has not been added to the proxy. Run: %s proxy configs add", args[0], hintProgram(cmd)))
 		}
-		removed, err := proxy.PruneBindingStubs(proxyConfigPath, names)
 		if err != nil {
-			utils.HandleError(err, "unable to remove stale binding stubs")
+			utils.HandleError(err)
+		}
+		policyPath := proxy.ConfigPolicyPath(entry.ID)
+		source := proxy.SourceForConfig(*entry, configuration.LocalConfig(cmd))
+		added, removed, err := proxy.SyncBindingStubs(context.Background(), *entry, source)
+		if err != nil {
+			utils.HandleError(err, "unable to sync the binding stubs")
 		}
 		if len(added) == 0 && len(removed) == 0 {
-			utils.Log(fmt.Sprintf("Already in step with your Doppler config: %s", proxyConfigPath))
+			utils.Log(fmt.Sprintf("Already in step with %s: %s", entry.Label(), policyPath))
 			return
 		}
 		if len(added) > 0 {
@@ -116,7 +76,7 @@ var proxyBindingsCmd = &cobra.Command{
 		if len(removed) > 0 {
 			utils.Log(fmt.Sprintf("Removed: %s", strings.Join(removed, ", ")))
 		}
-		utils.Log("Set a host for each, then restart the proxy to apply.")
+		utils.Log(fmt.Sprintf("Set a host for each in %s. A running proxy applies the change.", policyPath))
 	},
 }
 
@@ -413,9 +373,6 @@ func init() {
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml")
 	proxyStartCmd.Flags().String("upstream-proxy", "", "chain the proxy's own outbound connections through another HTTP proxy (e.g. http://127.0.0.1:3128 in a devcontainer)")
 	proxyStartCmd.Flags().Bool("allow-private-egress", false, "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)")
-	proxyBindingsCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml)")
-	proxyBindingsCmd.Flags().StringP("project", "p", "", "project (e.g. backend)")
-	proxyBindingsCmd.Flags().StringP("config", "c", "", "config (e.g. dev)")
 
 	proxyCmd.AddCommand(proxyBindingsCmd)
 	proxyCmd.AddCommand(proxyStartCmd)

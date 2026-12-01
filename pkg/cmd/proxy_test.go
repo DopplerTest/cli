@@ -246,3 +246,56 @@ func TestProxyStopStopsTheRunningProxy(t *testing.T) {
 		t.Fatalf("after stop the lock is held: %v, %v", running, err)
 	}
 }
+
+func TestProxyBindingsSyncsOneAddedConfig(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	api.setSecret("web", "dev", "NEW_TOKEN", "new")
+	t.Setenv("HOME", home)
+
+	run := runCLI(t, home, "proxy", "bindings", "web/dev", "--api-host", server.URL)
+	if run.code != 0 || !strings.Contains(run.stdout+run.stderr, "Added: NEW_TOKEN") {
+		t.Fatalf("bindings exited %d: %s %s", run.code, run.stdout, run.stderr)
+	}
+	policy, _ := os.ReadFile(proxy.ConfigPolicyPath("cfg-web-dev"))
+	if !strings.Contains(string(policy), "NEW_TOKEN") {
+		t.Fatalf("policy file = %s", policy)
+	}
+	if last := api.secretRequests[len(api.secretRequests)-1]; !strings.HasSuffix(last, " dp.st.dev.svca") {
+		t.Fatalf("bindings read the secrets with %q, want the config's service token", last)
+	}
+	for _, flag := range []string{"--project", "--config", "--proxy-config"} {
+		if run := runCLI(t, home, "proxy", "bindings", "web/dev", flag, "x"); run.code == 0 || !strings.Contains(run.stderr, "unknown flag") {
+			t.Errorf("bindings %s exited %d: %s", flag, run.code, run.stderr)
+		}
+	}
+	if run := runCLI(t, home, "proxy", "bindings", "web/stg"); run.code == 0 || !strings.Contains(run.stderr, "has not been added") {
+		t.Errorf("bindings for a config not added exited %d: %s", run.code, run.stderr)
+	}
+}
+
+func TestProxyStartReadsTheConfigOnce(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	before := len(api.secretRequests)
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the link's env file", func() bool {
+		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		return strings.Contains(string(env), "GITHUB_TOKEN=")
+	})
+	api.mu.Lock()
+	reads := len(api.secretRequests) - before
+	api.mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("proxy start read the config's secrets %d times", reads)
+	}
+}

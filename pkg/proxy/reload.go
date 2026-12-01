@@ -169,15 +169,29 @@ func (b *PolicyBuilder) keepSources(ids []string) {
 	}
 }
 
-// SyncStubs lists entry's secret names once, adds a binding stub for each new name
-// and removes the stubs of names that are gone. When Doppler reports new project or
-// config names, it records them in proxy.yaml.
+// SyncStubs syncs the binding stubs of entry, a config the proxy serves. It lists
+// the names through the proxy's own source, which keeps them as its first snapshot.
 func (b *PolicyBuilder) SyncStubs(ctx context.Context, entry ConfigEntry) (added, removed []string, err error) {
 	src := b.source(entry)
 	names, err := src.List(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	return syncStubNames(entry, names, src.inner)
+}
+
+// SyncBindingStubs lists entry's secret names once with src, adds a binding stub for
+// each new name and removes the stubs of names that are gone. When Doppler reports new
+// project or config names, it records them in proxy.yaml.
+func SyncBindingStubs(ctx context.Context, entry ConfigEntry, src ConfigSource) (added, removed []string, err error) {
+	names, err := src.List(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return syncStubNames(entry, names, src)
+}
+
+func syncStubNames(entry ConfigEntry, names []string, src ConfigSource) (added, removed []string, err error) {
 	err = WithWriteLock(func() error {
 		path := ConfigPolicyPath(entry.ID)
 		if added, err = MergeBindingStubs(path, names); err != nil {
@@ -186,7 +200,7 @@ func (b *PolicyBuilder) SyncStubs(ctx context.Context, entry ConfigEntry) (added
 		if removed, err = PruneBindingStubs(path, names); err != nil {
 			return err
 		}
-		project, config := src.inner.Names()
+		project, config := src.Names()
 		if project == "" || config == "" || (project == entry.Project && config == entry.Config) {
 			return nil
 		}
