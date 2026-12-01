@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -315,4 +316,63 @@ func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
 		}
 		return nil
 	})
+}
+
+// SetPolicyValue changes one value of the policy file of configID and keeps everything
+// else in it. key is unbound (deny or trust-first-use), pass_by_value (a
+// comma-separated list that replaces the list), or method.<SECRET> (a JSON object
+// with the keys of a method, or an empty value to remove the method).
+func SetPolicyValue(configID, key, value string) error {
+	var edit func(root *yaml.Node) error
+	switch {
+	case key == "unbound":
+		if value != "deny" && value != "trust-first-use" {
+			return fmt.Errorf("unbound must be deny or trust-first-use, got %q", value)
+		}
+		edit = func(root *yaml.Node) error { setMapValue(root, "unbound", scalar(value)); return nil }
+	case key == "pass_by_value":
+		names := splitList(value)
+		for _, name := range names {
+			if !ValidSecretName(name) {
+				return fmt.Errorf("%q is not a secret name", name)
+			}
+		}
+		edit = func(root *yaml.Node) error { setMapValue(root, "pass_by_value", sequence(names)); return nil }
+	case strings.HasPrefix(key, "method."):
+		secret := strings.TrimPrefix(key, "method.")
+		if !ValidSecretName(secret) {
+			return fmt.Errorf("%q is not a secret name", secret)
+		}
+		var method *yaml.Node
+		if value != "" {
+			var m CredentialMethod
+			dec := json.NewDecoder(strings.NewReader(value))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&m); err != nil {
+				return fmt.Errorf("the method must be a JSON object with kind, token_url, client_id, scopes, service, region or access_key_id: %w", err)
+			}
+			method = &yaml.Node{}
+			if err := method.Encode(m); err != nil {
+				return err
+			}
+		}
+		edit = func(root *yaml.Node) error {
+			methods := mapValue(root, "methods")
+			if method == nil {
+				if methods != nil && methods.Kind == yaml.MappingNode {
+					deleteMapValue(methods, secret)
+				}
+				return nil
+			}
+			if methods == nil || methods.Kind != yaml.MappingNode {
+				methods = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				setMapValue(root, "methods", methods)
+			}
+			setMapValue(methods, secret, method)
+			return nil
+		}
+	default:
+		return fmt.Errorf("%q is not a policy key. Keys: unbound, pass_by_value, method.<SECRET>", key)
+	}
+	return editConfigPolicy(configID, edit)
 }

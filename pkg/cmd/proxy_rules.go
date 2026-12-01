@@ -29,7 +29,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// proxyPolicyView is a config's policy file as the rules commands print it. The app reads it.
+// proxyPolicyView is a config's policy file as policy get, policy set and the rules
+// commands print it. The app reads it.
 type proxyPolicyView struct {
 	ID          string                            `json:"id"`
 	Label       string                            `json:"label"`

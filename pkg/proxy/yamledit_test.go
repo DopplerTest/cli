@@ -166,3 +166,39 @@ func TestAPolicyEditForARemovedConfigMakesNoFile(t *testing.T) {
 		t.Fatalf("a policy file was made for a removed config: %v", err)
 	}
 }
+
+func TestSetPolicyValue(t *testing.T) {
+	path := policyFixture(t)
+	for _, kv := range [][2]string{
+		{"unbound", "trust-first-use"},
+		{"pass_by_value", "MODEL_KEY, OTHER"},
+		{"method.CLIENT_SECRET", `{"kind":"oauth2_client_credentials","token_url":"https://auth.example.com/token","client_id":"abc","scopes":["read"]}`},
+	} {
+		if err := SetPolicyValue("cfg-1", kv[0], kv[1]); err != nil {
+			t.Fatalf("SetPolicyValue(%s): %v", kv[0], err)
+		}
+	}
+	cfg, _, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Unbound != "trust-first-use" || strings.Join(cfg.PassByValue, ",") != "MODEL_KEY,OTHER" ||
+		cfg.Methods["CLIENT_SECRET"].ClientID != "abc" || cfg.Methods["AWS_SECRET_ACCESS_KEY"].Region != "us-west-2" {
+		t.Fatalf("policy = %+v", cfg)
+	}
+	assertKept(t, path)
+
+	if err := SetPolicyValue("cfg-1", "method.CLIENT_SECRET", ""); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ = LoadPolicyFile(path)
+	if _, ok := cfg.Methods["CLIENT_SECRET"]; ok {
+		t.Fatal("the method was not removed")
+	}
+	for _, kv := range [][2]string{{"unbound", "allow"}, {"pass_by_value", "A-B"}, {"method.X", `{"kind":"x","tokenurl":"y"}`}, {"listen_address", "x"}} {
+		if err := SetPolicyValue("cfg-1", kv[0], kv[1]); err == nil {
+			t.Errorf("SetPolicyValue(%s, %s) succeeded", kv[0], kv[1])
+		}
+	}
+	assertKept(t, path)
+}
