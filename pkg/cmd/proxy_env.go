@@ -224,6 +224,16 @@ func (r proxyRun) environ(base []string) []string {
 // link for the directory, a new link for the directory's doppler setup scope, the
 // global link.
 func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *proxy.ConfigEntry) {
+	state, link, entry := findProxyLink(cmd)
+	if link == nil {
+		utils.HandleError(noConfigAddedError(cmd))
+	}
+	return state, link, entry
+}
+
+// findProxyLink is resolveProxyLink with no link, rather than an error, when no
+// flag names one, the directory has no link and no setup, and no config is added.
+func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *proxy.ConfigEntry) {
 	state, err := proxy.LoadState()
 	if err != nil {
 		utils.HandleError(err)
@@ -302,7 +312,7 @@ func resolveProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, 
 	}
 
 	if !hasGlobal {
-		utils.HandleError(noConfigAddedError(cmd))
+		return state, nil, nil
 	}
 	return found(global)
 }

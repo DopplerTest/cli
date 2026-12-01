@@ -305,15 +305,6 @@ func syncStubNames(entry ConfigEntry, names []string, src ConfigSource) (added, 
 	return added, removed, err
 }
 
-// GlobalConfig is the config the global link uses, if there is one.
-func GlobalConfig(state *ProxyState) (*ConfigEntry, bool) {
-	link, ok := state.FindLink(state.GlobalLink)
-	if !ok {
-		return nil, false
-	}
-	return state.FindConfig(link.Config)
-}
-
 // ServedConfigs are the configs a running proxy serves: every config a link uses, in
 // the order proxy.yaml lists them. A config no link uses is not served.
 func ServedConfigs(state *ProxyState) []ConfigEntry {

@@ -17,6 +17,8 @@ limitations under the License.
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -47,5 +49,84 @@ func TestProxyNotesWithNoConfigAdded(t *testing.T) {
 	run := runCLI(t, t.TempDir(), "proxy", "notes")
 	if run.code != 0 || !strings.Contains(run.stdout, "No secret has an allowed destination yet") {
 		t.Fatalf("notes exited %d: %s", run.code, run.stdout)
+	}
+}
+
+// Notes describe the config of the link proxy env and proxy run would use: the
+// directory's link, or the one --link or --global names.
+func TestProxyNotesDescribeTheLinksConfig(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	t.Setenv("HOME", home)
+	for id, host := range map[string]string{"cfg-web-dev": "dev.example.com", "cfg-web-prd": "prd.example.com"} {
+		if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath(id), []byte("bindings:\n  GITHUB_TOKEN:\n    - host: "+host+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := linkedDir(t, "site")
+	inside := filepath.Join(dir, "app")
+	if err := os.Mkdir(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linked := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", dir)
+
+	for _, c := range []struct {
+		name, dir string
+		args      []string
+		host      string
+	}{
+		{"the directory's link", inside, nil, "prd.example.com"},
+		{"the global link with no directory link", home, nil, "dev.example.com"},
+		{"--global", inside, []string{"--global"}, "dev.example.com"},
+		{"--link", home, []string{"--link", linked.ID}, "prd.example.com"},
+		{"--dir", home, []string{"--dir", inside}, "prd.example.com"},
+	} {
+		run := runCLIIn(t, home, c.dir, nil, append([]string{"proxy", "notes"}, c.args...)...)
+		other := "dev.example.com"
+		if c.host == other {
+			other = "prd.example.com"
+		}
+		if run.code != 0 || !strings.Contains(run.stdout, "- GITHUB_TOKEN: "+c.host) || strings.Contains(run.stdout, other) {
+			t.Fatalf("notes for %s exited %d: %s %s", c.name, run.code, run.stdout, run.stderr)
+		}
+	}
+	if run := runCLI(t, home, "proxy", "notes", "--link", "lnk_missing"); run.code == 0 || !strings.Contains(run.stderr, "there is no link") {
+		t.Fatalf("notes for an unknown link exited %d: %s", run.code, run.stderr)
+	}
+}
+
+// Notes in a set-up directory with no link link it, as proxy env does, so the notes
+// describe the config the agent's process then gets.
+func TestProxyNotesLinkASetUpDirectory(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	t.Setenv("HOME", home)
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath("cfg-web-prd"), []byte("bindings:\n  GITHUB_TOKEN:\n    - host: prd.example.com\n")); err != nil {
+		t.Fatal(err)
+	}
+	dir := linkedDir(t, "site")
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=prd", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLIIn(t, home, dir, nil, "proxy", "notes")
+	if run.code != 0 || !strings.Contains(run.stdout, "- GITHUB_TOKEN: prd.example.com") || !strings.Contains(run.stderr, "Linked "+dir+" to web/prd") {
+		t.Fatalf("notes exited %d: %s %s", run.code, run.stdout, run.stderr)
+	}
+	if link, ok := readState(t, home).LinkAt(dir); !ok || link.Config != "cfg-web-prd" {
+		t.Fatalf("links = %+v, want one for %s", readState(t, home).Links, dir)
 	}
 }

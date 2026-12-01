@@ -28,16 +28,15 @@ var proxyNotesCmd = &cobra.Command{
 	Use:   "notes",
 	Short: "Print what an agent needs to know about the proxy",
 	Long: `Print what an agent needs to know about placeholders and refused requests, with
-the hosts each secret of the global link's config may reach. Give it to an agent as
+the hosts each secret of the link's config may reach. The link is the one proxy env
+and proxy run use: the one --link names, the global link with --global, or else the
+link for the directory: the config its doppler setup scope names, which gets a link
+and is added first when needed, or the global link. Give it to an agent as
 instructions. Nothing is added to an agent's command for you.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		state, err := proxy.LoadState()
-		if err != nil {
-			utils.HandleError(err)
-		}
 		policy := &proxy.ProxyConfig{}
-		if entry, ok := proxy.GlobalConfig(state); ok {
+		if _, link, entry := findProxyLink(cmd); link != nil {
 			loaded, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath(entry.ID))
 			if err != nil {
 				utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so these notes list no binding: %v", entry.Label(), err))
@@ -50,5 +49,6 @@ instructions. Nothing is added to an agent's command for you.`,
 }
 
 func init() {
+	addProxyLinkFlags(proxyNotesCmd)
 	proxyCmd.AddCommand(proxyNotesCmd)
 }
