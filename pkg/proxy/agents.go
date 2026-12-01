@@ -28,23 +28,26 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// AgentProfile is a named agent: the Doppler project and config it reads, the
-// command the sandbox runs, the host directories mounted into it, and the service
-// token minted for it. Its proxy config (bindings, passthrough, ...) lives beside it
-// as config.yaml, and its proxy state (CA, agent env, log) under proxy/.
+// AgentProfile is a named agent: the Doppler project and config it reads, the kind
+// of agent it is, and the service token minted for it. Its proxy config (bindings,
+// passthrough, ...) lives beside it as config.yaml, and its proxy state (CA, agent
+// env, log) under proxy/.
 type AgentProfile struct {
-	Name    string   `yaml:"name" json:"name"`
-	Project string   `yaml:"project" json:"project"`
-	Config  string   `yaml:"config" json:"config"`
-	Command []string `yaml:"command" json:"command"`
-	// Agent is the program family the user picked when creating the agent (claude, codex,
-	// gemini, aider or other), kept apart from Command so a wrapper or alias in the command
-	// does not change which provider credential the agent is offered. Empty on agents
-	// created before the field existed; callers fall back to the command then.
-	Agent     string   `yaml:"agent,omitempty" json:"agent"`
-	Mounts    []string `yaml:"mounts" json:"mounts"`
-	TokenSlug string   `yaml:"token_slug,omitempty" json:"token_slug"`
-	TokenName string   `yaml:"token_name,omitempty" json:"token_name"`
+	Name    string `yaml:"name" json:"name"`
+	Project string `yaml:"project" json:"project"`
+	Config  string `yaml:"config" json:"config"`
+	// Command is the command an older version stored for `agent run` to start. No
+	// profile gets one now. It was written for the container that version ran it in, and
+	// can hold flags that are not safe on the user's machine, so it is never run. It is
+	// still read, kept in the file and shown with the agent.
+	Command []string `yaml:"command,omitempty" json:"command"`
+	// Agent is the kind of agent the user picked when creating it (claude, codex,
+	// gemini, aider or other). It decides the program `agent run` starts and the
+	// provider hosts the agent's proxy config starts with. Empty on agents created
+	// before the field existed, which run claude.
+	Agent     string `yaml:"agent,omitempty" json:"agent"`
+	TokenSlug string `yaml:"token_slug,omitempty" json:"token_slug"`
+	TokenName string `yaml:"token_name,omitempty" json:"token_name"`
 	// TokenExpiresAt is the RFC3339 expiry the API reports for the service token,
 	// or "" when the token was minted without one.
 	TokenExpiresAt string `yaml:"token_expires_at,omitempty" json:"token_expires_at"`
@@ -62,6 +65,12 @@ const (
 	agentTokenFile   = "token"
 	agentDataDirName = "proxy"
 )
+
+// RunCommand returns what `agent run` starts for the agent when the user names no
+// command: the program of its kind, and never the command an older profile stores.
+func (p AgentProfile) RunCommand() []string {
+	return []string{AgentProgram(p.Agent)}
+}
 
 var agentNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
@@ -188,47 +197,4 @@ func NextAgentPort(configDir string) int {
 		port++
 	}
 	return port
-}
-
-// AgentPort returns the port an agent's proxy listens on, from its config.yaml.
-func AgentPort(configDir, name string) int {
-	addr := ReadListenAddress(AgentConfigPath(AgentDir(configDir, name)))
-	if i := strings.LastIndex(addr, ":"); i >= 0 {
-		var port int
-		if _, err := fmt.Sscanf(addr[i+1:], "%d", &port); err == nil {
-			return port
-		}
-	}
-	return DefaultAgentPort
-}
-
-// AgentHomeVolume names the Docker volume that keeps the agent's home directory
-// between runs, so a login done once inside the sandbox sticks.
-func AgentHomeVolume(name string) string { return "doppler-agent-" + name + "-home" }
-
-// ParseMount splits a mount spec of the form /host/path[:ro] and resolves the
-// host path to an absolute directory.
-func ParseMount(spec string) (hostPath string, readOnly bool, err error) {
-	spec = strings.TrimSpace(spec)
-	if strings.HasSuffix(spec, ":ro") {
-		readOnly = true
-		spec = strings.TrimSuffix(spec, ":ro")
-	} else {
-		spec = strings.TrimSuffix(spec, ":rw")
-	}
-	if spec == "" {
-		return "", false, errors.New("empty mount path")
-	}
-	abs, err := filepath.Abs(spec)
-	if err != nil {
-		return "", false, err
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return "", false, err
-	}
-	if !info.IsDir() {
-		return "", false, fmt.Errorf("%s is not a directory", abs)
-	}
-	return abs, readOnly, nil
 }

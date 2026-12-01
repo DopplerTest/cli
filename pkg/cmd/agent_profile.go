@@ -17,7 +17,6 @@ limitations under the License.
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +30,6 @@ import (
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	agentproxy "github.com/DopplerTest/agent-proxy"
-	"github.com/DopplerTest/agent-proxy/sandbox"
 	"github.com/spf13/cobra"
 )
 
@@ -46,11 +44,6 @@ type agentView struct {
 	CAPath        string `json:"ca_path"`
 	HasToken      bool   `json:"has_token"`
 	ListenAddress string `json:"listen_address"`
-	// EnvKeys are the names in the agent's local environment (provider credentials). Values are never exposed.
-	EnvKeys []string `json:"env_keys"`
-	// SharedEnvKeys are the names in the shared environment every agent inherits. An
-	// agent's own entry wins over a shared one of the same name. Values are never exposed.
-	SharedEnvKeys []string `json:"shared_env_keys"`
 	// LastRun is nil until the agent has been run at least once.
 	LastRun *proxy.LastRun `json:"last_run"`
 }
@@ -58,14 +51,6 @@ type agentView struct {
 func viewOf(p proxy.AgentProfile) agentView {
 	dir := proxy.AgentDir(configuration.UserConfigDir, p.Name)
 	data := proxy.AgentDataDir(dir)
-	envKeys := proxy.AgentEnvKeys(dir)
-	if envKeys == nil {
-		envKeys = []string{}
-	}
-	sharedEnvKeys := proxy.SharedEnvKeys(configuration.UserConfigDir)
-	if sharedEnvKeys == nil {
-		sharedEnvKeys = []string{}
-	}
 	// A corrupt record reads as "never run" rather than breaking the whole listing.
 	lastRun, _ := proxy.ReadLastRun(dir)
 	return agentView{
@@ -77,8 +62,6 @@ func viewOf(p proxy.AgentProfile) agentView {
 		CAPath:        agentproxy.CACertPath(data),
 		HasToken:      proxy.ReadAgentToken(dir) != "",
 		ListenAddress: proxy.ReadListenAddress(proxy.AgentConfigPath(dir)),
-		EnvKeys:       envKeys,
-		SharedEnvKeys: sharedEnvKeys,
 		LastRun:       lastRun,
 	}
 }
@@ -137,7 +120,7 @@ func recordAgentWorkplace(configDir string, p *proxy.AgentProfile, lookup func()
 
 var agentCreateCmd = &cobra.Command{
 	Use:   "create <name>",
-	Short: "Create a named agent: a project and config, a service token minted for it, a command, and the directories it can see",
+	Short: "Create a named agent: a project and config, and a service token minted for it",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		name := args[0]
@@ -162,22 +145,9 @@ var agentCreateCmd = &cobra.Command{
 			utils.HandleError(errors.New("pass --project and --config, or run this in a directory set up with `doppler-beta setup`"))
 		}
 
-		command, _ := cmd.Flags().GetString("command")
 		agentKind, _ := cmd.Flags().GetString("agent")
 		if agentKind != "" && !proxy.IsKnownAgent(agentKind) {
 			utils.HandleError(fmt.Errorf("unknown --agent %q; use one of %s", agentKind, strings.Join(proxy.KnownAgents, ", ")))
-		}
-		mountFlags, _ := cmd.Flags().GetStringArray("mount")
-		var mounts []string
-		for _, m := range mountFlags {
-			host, ro, err := proxy.ParseMount(m)
-			if err != nil {
-				utils.HandleError(err, "invalid --mount")
-			}
-			if ro {
-				host += ":ro"
-			}
-			mounts = append(mounts, host)
 		}
 
 		hostname, _ := os.Hostname()
@@ -195,9 +165,7 @@ var agentCreateCmd = &cobra.Command{
 			Name:           name,
 			Project:        project,
 			Config:         config,
-			Command:        strings.Fields(command),
 			Agent:          agentKind,
-			Mounts:         mounts,
 			TokenSlug:      minted.Slug,
 			TokenName:      minted.Name,
 			TokenExpiresAt: minted.ExpiresAt,
@@ -216,10 +184,10 @@ var agentCreateCmd = &cobra.Command{
 			utils.HandleError(err, "unable to store the agent's token")
 		}
 		port := proxy.NextAgentPort(configuration.UserConfigDir)
-		if _, _, err := proxy.LoadOrScaffoldWith(proxy.AgentConfigPath(dir), proxy.ProviderHostsFor(p.Agent, p.Command)); err != nil {
+		if _, _, err := proxy.LoadOrScaffoldWith(proxy.AgentConfigPath(dir), proxy.ProviderHostsFor(p.Agent, p.RunCommand())); err != nil {
 			utils.HandleError(err, "unable to scaffold the agent's proxy config")
 		}
-		if err := proxy.SetListenAddress(proxy.AgentConfigPath(dir), fmt.Sprintf("0.0.0.0:%d", port)); err != nil {
+		if err := proxy.SetListenAddress(proxy.AgentConfigPath(dir), fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
 			utils.HandleError(err, "unable to set the agent's listen address")
 		}
 
@@ -281,7 +249,7 @@ var agentListCmd = &cobra.Command{
 			return
 		}
 		for _, a := range agents {
-			utils.Print(fmt.Sprintf("%s\t%s/%s\t%s", a.Name, a.Project, a.Config, strings.Join(a.Command, " ")))
+			utils.Print(fmt.Sprintf("%s\t%s/%s\t%s", a.Name, a.Project, a.Config, strings.Join(a.RunCommand(), " ")))
 		}
 	},
 }
@@ -318,22 +286,13 @@ var agentDeleteCmd = &cobra.Command{
 				utils.HandleError(herr.Unwrap(), "unable to revoke the agent's service token (pass --keep-token to delete the agent anyway)")
 			}
 		}
-		if err := os.RemoveAll(proxy.AgentDir(configuration.UserConfigDir, name)); err != nil {
+		agentDir := proxy.AgentDir(configuration.UserConfigDir, name)
+		forgetProxyCA(agentproxy.CACertPath(proxy.AgentDataDir(agentDir)))
+		if err := os.RemoveAll(agentDir); err != nil {
 			utils.HandleError(err, "unable to remove the agent directory")
 		}
-		// The home volume can hold the agent's own provider login, and its name is
-		// derived from the agent name, so a later agent of the same name would
-		// silently reuse it. If removal fails (a sandbox is still running, or a different
-		// container CLI), warn with the manual cleanup rather than leaving it a silent orphan.
-		dockerBin, _ := cmd.Flags().GetString("docker")
-		volume := proxy.AgentHomeVolume(name)
-		homeVolumeRemoved := true
-		if rmErr := sandbox.RemoveHomeVolume(context.Background(), dockerBin, volume); rmErr != nil {
-			homeVolumeRemoved = false
-			utils.PrintWarning(fmt.Sprintf("Removed the agent, but its home volume %q may remain (it can hold the agent's login). Remove it with `%s volume rm %s`.", volume, dockerBin, volume))
-		}
 		if utils.OutputJSON {
-			printJSON(map[string]any{"deleted": name, "token_revoked": !keepToken && p.TokenSlug != "", "home_volume_removed": homeVolumeRemoved})
+			printJSON(map[string]any{"deleted": name, "token_revoked": !keepToken && p.TokenSlug != ""})
 			return
 		}
 		utils.Log("Deleted agent " + name)
@@ -432,13 +391,10 @@ func httpErr(herr http.Error) error {
 func init() {
 	agentCreateCmd.Flags().StringP("project", "p", "", "Doppler project the agent reads")
 	agentCreateCmd.Flags().StringP("config", "c", "", "Doppler config the agent reads")
-	agentCreateCmd.Flags().String("command", "claude", "command the sandbox runs")
-	agentCreateCmd.Flags().String("agent", "", "the agent family the command runs (claude, codex, gemini, aider or other); decides the provider hosts and credential, defaults to the command's program")
-	agentCreateCmd.Flags().StringArray("mount", nil, "host directory mounted at /workspace/<basename>; repeat for more, append :ro for read-only")
+	agentCreateCmd.Flags().String("agent", "", "the agent that agent run starts (claude, codex, gemini, aider or other); also decides the provider hosts. Without it, and for other, agent run starts claude")
 	agentCreateCmd.Flags().Duration("max-age", 0, "service token expires after this duration (e.g. '720h'); 0 means no expiry")
 	agentRotateCmd.Flags().Duration("max-age", 0, "service token expires after this duration (e.g. '720h'); 0 means no expiry")
 	agentDeleteCmd.Flags().Bool("keep-token", false, "leave the service token in place")
-	agentDeleteCmd.Flags().String("docker", "docker", "container CLI used to remove the agent's home volume (docker, podman, ...)")
 	agentCmd.AddCommand(agentCreateCmd)
 	agentCmd.AddCommand(agentListCmd)
 	agentCmd.AddCommand(agentShowCmd)

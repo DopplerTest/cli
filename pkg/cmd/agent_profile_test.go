@@ -8,9 +8,16 @@ you may not use this file except in compliance with the License.
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
 	"testing"
 
+	"github.com/DopplerHQ/cli/pkg/configuration"
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 )
@@ -71,6 +78,28 @@ func TestRecordAgentWorkplaceLeavesTheProfileAloneWhenTheLookupFails(t *testing.
 	}
 }
 
+// A new agent's proxy accepts connections from this machine only.
+func TestAgentCreateSetsALoopbackListenAddress(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v3/configs/config/tokens" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"token":{"name":"agent-proxy demo","key":"dp.st.new","slug":"new-slug"}}`)
+	}))
+	t.Cleanup(api.Close)
+	configDir := t.TempDir()
+
+	output, code := runAgentCommand(t, configDir, "create", "demo", "--project", "proj", "--config", "dev", "--token", "dp.pt.test", "--api-host", api.URL)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0. Output:\n%s", code, output)
+	}
+	want := fmt.Sprintf("127.0.0.1:%d", proxy.DefaultAgentPort)
+	if got := proxy.ReadListenAddress(proxy.AgentConfigPath(proxy.AgentDir(configDir, "demo"))); got != want {
+		t.Fatalf("listen_address = %q, want %q", got, want)
+	}
+}
+
 func TestBackfillWorkplacesRecordsFromEachAgentsOwnToken(t *testing.T) {
 	dir := t.TempDir()
 	for _, p := range []*proxy.AgentProfile{
@@ -118,5 +147,62 @@ func TestBackfillWorkplacesRecordsFromEachAgentsOwnToken(t *testing.T) {
 	// Only the agents that have a token and no workplace are looked up, each with its own token.
 	if len(looked) != 2 || (looked[0] != "dp.st.other" && looked[1] != "dp.st.other") || (looked[0] != "dp.st.gone" && looked[1] != "dp.st.gone") {
 		t.Fatalf("looked up %v, want the legacy and failing tokens only", looked)
+	}
+}
+
+// The desktop app reads this output, so it is pinned whole: the two fields and no
+// warning beside them.
+func TestAgentDeleteRemovesTheAgentAndPrintsTheResult(t *testing.T) {
+	configDir, _ := seedAgent(t)
+
+	output, code := runAgentCommand(t, configDir, "delete", "demo", "--keep-token", "--json")
+	if want := `{"deleted":"demo","token_revoked":false}` + "\n"; code != 0 || output != want {
+		t.Fatalf("exit code = %d, output = %q, want 0 and %q", code, output, want)
+	}
+	if _, err := os.Stat(proxy.AgentDir(configDir, "demo")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the agent's directory should be gone, Stat returned %v", err)
+	}
+}
+
+// The desktop app reads this shape from agent list, show, create and rotate, so the
+// field names are pinned here.
+func TestAgentViewJSONFields(t *testing.T) {
+	configDir := t.TempDir()
+	previous := configuration.UserConfigDir
+	configuration.UserConfigDir = configDir
+	t.Cleanup(func() { configuration.UserConfigDir = previous })
+
+	data, err := json.Marshal(viewOf(proxy.AgentProfile{Name: "demo", Project: "proj", Config: "dev", Command: []string{"claude"}, Agent: "claude"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(fields))
+	for name := range fields {
+		got = append(got, name)
+	}
+	slices.Sort(got)
+	want := []string{
+		"agent", "agent_env_path", "ca_path", "command", "config", "config_path", "created_at", "data_dir", "dir",
+		"has_token", "last_run", "listen_address", "name", "project", "token_expires_at", "token_name", "token_slug",
+		"workplace_name", "workplace_slug",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("agent view fields = %v, want %v", got, want)
+	}
+
+	// A new agent stores no command. The field stays, with null in it.
+	data, err = json.Marshal(viewOf(proxy.AgentProfile{Name: "demo", Project: "proj", Config: "dev", Agent: "codex"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if command, ok := fields["command"]; !ok || command != nil {
+		t.Errorf("command of a new agent = %v (present: %v), want the field with null", command, ok)
 	}
 }

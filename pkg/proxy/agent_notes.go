@@ -18,30 +18,34 @@ package proxy
 
 import (
 	_ "embed"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
 
-// The notes the agent is handed at the start of every run live in sandbox_notes.md so
-// the prose is reviewed as prose. They say enough to do real work accurately, and
-// nothing that helps an agent misbehave: what a placeholder is and how to use one,
-// which destination each secret may reach, what a refusal looks like and the one
-// correct response to it, and where files persist.
+// The notes the agent is given at the start of a run live in agent_notes.md so the
+// prose is reviewed as prose. They say enough to do real work accurately, and nothing
+// that helps an agent misbehave: what a placeholder is and how to use one, which
+// destination each secret may reach, and what a refusal looks like and the one correct
+// response to it.
 //
 // Deliberately absent: the passthrough list (the hosts the proxy does not inspect are a
 // map to the exit), how injection or scrubbing work, the proxy address or credential,
-// and any vocabulary of ways around the sandbox. The firewall enforces those; the notes
-// should not advertise them. TestSandboxNotesNeverHelpAnAgentMisbehave holds that line.
+// where the proxy keeps its files, and any vocabulary of ways around the proxy. On the
+// user's machine nothing stops a request that skips the proxy, and only the
+// placeholders keep a real value from the agent, so the notes must not suggest one.
+// TestAgentNotesNeverHelpAnAgentMisbehave holds that line.
 //
-//go:embed sandbox_notes.md
-var sandboxNotesTemplate string
+//go:embed agent_notes.md
+var agentNotesTemplate string
 
 const bindingsPlaceholder = "{{bindings}}"
 
-// RenderSandboxNotes fills the template's one slot, the allowed destination for each
+// RenderAgentNotes fills the template's one slot, the allowed destination for each
 // bound secret in name order, from the agent's resolved proxy config.
-func RenderSandboxNotes(cfg *ProxyConfig) string {
-	return strings.Replace(sandboxNotesTemplate, bindingsPlaceholder, renderBindings(cfg), 1)
+func RenderAgentNotes(cfg *ProxyConfig) string {
+	return strings.Replace(agentNotesTemplate, bindingsPlaceholder, renderBindings(cfg), 1)
 }
 
 func renderBindings(cfg *ProxyConfig) string {
@@ -65,4 +69,68 @@ func renderBindings(cfg *ProxyConfig) string {
 	}
 	b.WriteString("\nAny other secret in your environment has no allowed destination yet; the user is asked on first use.")
 	return b.String()
+}
+
+// Claude Code takes text for its system prompt with claudeNotesFlag, or from a file
+// with claudeNotesFileFlag. It refuses a command that has both.
+const (
+	claudeNotesFlag     = "--append-system-prompt"
+	claudeNotesFileFlag = "--append-system-prompt-file"
+)
+
+// PromptFile is a file of system prompt text an agent run writes for Claude Code.
+type PromptFile struct {
+	Path    string
+	Content []byte
+}
+
+// CommandWithNotes returns the command with the notes given to the agent as an
+// argument. Only Claude Code takes them this way, so any other command is returned as
+// it is. The flag goes straight after the program, because Claude Code refuses it after
+// a subcommand. A command that already sets the flag keeps its one flag and gets the
+// notes after its own text, in the same argument.
+//
+// A command that names a file of text with claudeNotesFileFlag gets no flag added,
+// since Claude Code refuses the two together. The file it names is replaced by one for
+// the caller to write into dataDir: the text of the user's file and then the notes.
+// When the user's file cannot be read, the command is returned as it is, with the
+// error.
+func CommandWithNotes(command []string, notes, dataDir string, readFile func(string) ([]byte, error)) ([]string, []PromptFile, error) {
+	if len(command) == 0 || notes == "" || filepath.Base(command[0]) != "claude" {
+		return command, nil, nil
+	}
+	withNotes := slices.Clone(command)
+	var files []PromptFile
+	hasFlag := false
+	for i := 1; i < len(withNotes); i++ {
+		flag, value, inOneArgument := strings.Cut(withNotes[i], "=")
+		if flag != claudeNotesFlag && flag != claudeNotesFileFlag {
+			continue
+		}
+		prefix := flag + "="
+		if !inOneArgument {
+			if i+1 == len(withNotes) {
+				break
+			}
+			i++
+			prefix, value = "", withNotes[i]
+		}
+		if flag == claudeNotesFileFlag {
+			text, err := readFile(value)
+			if err != nil {
+				return command, nil, err
+			}
+			content := []byte(strings.TrimRight(string(text), "\n") + "\n\n" + notes)
+			files = append(files, PromptFile{Path: contentPath(dataDir, "append-system-prompt", ".md", content), Content: content})
+			value = files[len(files)-1].Path
+		} else {
+			value += "\n\n" + notes
+		}
+		withNotes[i] = prefix + value
+		hasFlag = true
+	}
+	if hasFlag {
+		return withNotes, files, nil
+	}
+	return slices.Concat(command[:1], []string{claudeNotesFlag, notes}, command[1:]), nil, nil
 }

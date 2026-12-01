@@ -309,9 +309,8 @@ var proxyStartCmd = &cobra.Command{
 
 		// Address precedence: --address flag (if explicitly set) > config
 		// listen_address > the flag's built-in default. The scaffolded default is
-		// 0.0.0.0, which serves both host tools and the sandbox container; the
-		// per-run proxy token (below) is what keeps a broad bind from being an open
-		// proxy.
+		// loopback. A config or flag may still bind a wider address, and the per-run
+		// proxy token (below) is what keeps that from being an open proxy.
 		if !cmd.Flags().Changed("address") && proxyConfig.ListenAddress != "" {
 			address = proxyConfig.ListenAddress
 		}
@@ -329,16 +328,6 @@ var proxyStartCmd = &cobra.Command{
 			utils.HandleError(err, "unable to generate the proxy token")
 		}
 
-		// An agent's own provider credential is handed to its sandbox for real, so the
-		// proxy is told it too, to refuse it anywhere but the provider.
-		var agentType string
-		var agentEnv map[string]string
-		if agent != nil {
-			agentType = agent.Agent
-			localEnv, _ := proxy.ReadAgentEnv(proxy.AgentDir(configuration.UserConfigDir, agent.Name))
-			sharedEnv, _ := proxy.ReadSharedEnv(configuration.UserConfigDir)
-			agentEnv = proxy.MergeAgentEnv(localEnv, proxy.SharedEnvFor(agentType, sharedEnv))
-		}
 		opts, err := engineOptions(proxyConfig, proxyStartInputs{
 			address:            address,
 			dataDir:            dataDir,
@@ -348,8 +337,6 @@ var proxyStartCmd = &cobra.Command{
 			proxyToken:         proxyToken,
 			allowPrivateEgress: allowPrivateEgress,
 			source:             source,
-			agentType:          agentType,
-			agentEnv:           agentEnv,
 		})
 		if err != nil {
 			utils.HandleError(err, "invalid bindings in the proxy config")
@@ -441,9 +428,7 @@ func sortedCopy(names []string) []string {
 type proxyStartInputs struct {
 	address, dataDir, upstreamProxy, proxyToken string
 	allowPrivateEgress                          bool
-	passthrough                                 []string          // the --passthrough hosts, added to the config's
-	agentType                                   string            // the agent's type, for --agent; empty otherwise
-	agentEnv                                    map[string]string // what the agent's sandbox is handed by value
+	passthrough                                 []string // the --passthrough hosts, added to the config's
 	logOut                                      io.Writer
 	source                                      agentproxy.SecretSource
 }
@@ -472,14 +457,13 @@ func engineOptions(cfg *proxy.ProxyConfig, in proxyStartInputs) (proxy.Options, 
 		AllowProtocolUpgrades: policy.AllowProtocolUpgrades,
 		Methods:               policy.Methods,
 		PassByValue:           cfg.PassByValue,
-		AgentCredentials:      proxy.GuardedCredentials(in.agentType, in.agentEnv, policy.PassthroughHosts),
 	}, nil
 }
 
 func init() {
 	proxyStartCmd.Flags().String("engine", "masked-hash", "proxy engine to run")
 	proxyStartCmd.Flags().String("agent", "", "run the proxy for a named agent: its service token, project, config, proxy config and state")
-	proxyStartCmd.Flags().String("address", "0.0.0.0:14322", "address the proxy listens on; serves host + sandbox (set 127.0.0.1 for loopback-only, no sandbox). Overrides listen_address in the proxy config")
+	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on. Overrides listen_address in the proxy config")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default <data-dir>/proxy.log)")
 	proxyStartCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml, scaffolded on first run)")
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, appended to the config's passthrough list")
@@ -516,7 +500,7 @@ func init() {
 }
 
 // loadOrMintProxyToken returns the credential clients must present to this proxy.
-// It lives beside the CA in the data dir and is reused across restarts, so a sandbox
+// It lives beside the CA in the data dir and is reused across restarts, so an agent
 // that is already running keeps working when the proxy is restarted to pick up a
 // config change. The data dir is 0700 and the file 0600.
 func loadOrMintProxyToken(dataDir string) (string, error) {
