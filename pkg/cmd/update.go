@@ -49,9 +49,7 @@ var updateCmd = &cobra.Command{
 
 func init() {
 	updateCmd.Flags().BoolP("force", "f", false, "install the latest CLI regardless of whether there's an update available")
-	// A rebranded distribution (e.g. the agent-proxy demo build) must not self-update:
-	// `update` fetches the official doppler release, which would overwrite this binary.
-	if !version.IsRenamed() {
+	if version.CanSelfUpdate() {
 		rootCmd.AddCommand(updateCmd)
 	}
 }

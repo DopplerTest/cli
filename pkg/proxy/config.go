@@ -277,8 +277,7 @@ protocol_upgrades: refuse
 #     missing_bindings: fail
 `
 
-// defaultPassthrough is what a plain ` + "`proxy start`" + ` scaffolds. An agent's config is
-// scaffolded for the agent it runs instead (see ProviderHosts).
+// defaultPassthrough is what `proxy start` scaffolds.
 var defaultPassthrough = ProviderHosts([]string{"claude"})
 
 // starterConfig is the default-rendered starter, kept for callers and tests that
@@ -305,8 +304,7 @@ func LoadOrScaffold(path string) (cfg *ProxyConfig, created bool, err error) {
 }
 
 // LoadOrScaffoldWith is LoadOrScaffold with the passthrough hosts the starter config
-// should carry, so an agent's config starts with its own provider's hosts and nothing
-// else. Nil means an empty list.
+// should carry. Nil means an empty list.
 func LoadOrScaffoldWith(path string, passthrough []string) (cfg *ProxyConfig, created bool, err error) {
 	starter := renderStarterConfig(passthrough)
 	data, err := os.ReadFile(path)
@@ -526,52 +524,6 @@ func (c *ProxyConfig) SecretsWithoutBinding(names []string) []string {
 		out = append(out, n)
 	}
 	return out
-}
-
-// SetMissingBindings rewrites the unbound_report line in the config at path, leaving the
-// rest of the file byte-identical so the operator's comments and edits survive.
-func SetMissingBindings(path, mode string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(string(data), "\n")
-	for i, l := range lines {
-		if strings.HasPrefix(l, "missing_bindings:") {
-			lines[i] = "missing_bindings: " + mode
-			return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
-		}
-	}
-	return fmt.Errorf("no missing_bindings line found in %s", path)
-}
-
-// SetListenAddress rewrites the listen_address line in place.
-func SetListenAddress(path, address string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(string(data), "\n")
-	for i, l := range lines {
-		if strings.HasPrefix(l, "listen_address:") {
-			lines[i] = "listen_address: " + address
-			return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
-		}
-	}
-	return fmt.Errorf("no listen_address line found in %s", path)
-}
-
-// ReadListenAddress returns the config's listen_address, or "" when unset.
-func ReadListenAddress(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	cfg, err := parseProxyConfig(data)
-	if err != nil {
-		return ""
-	}
-	return cfg.ListenAddress
 }
 
 // PruneBindingStubs removes the commented stub for every secret in the bindings section
