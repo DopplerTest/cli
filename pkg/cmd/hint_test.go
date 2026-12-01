@@ -27,8 +27,16 @@ import (
 )
 
 // runCLIEnv tells this test binary to run as the CLI, so a test can start it by a path
-// or a name of its choosing. TestMain reads it.
+// or a name of its choosing.
 const runCLIEnv = "DOPPLER_TEST_RUN_CLI"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(runCLIEnv) == "" {
+		os.Exit(m.Run())
+	}
+	Execute()
+	os.Exit(0)
+}
 
 // The hint names the CLI by its bare name only when that name on the PATH is this CLI.
 // Otherwise it names the path the CLI was started from, so the command runs this copy.

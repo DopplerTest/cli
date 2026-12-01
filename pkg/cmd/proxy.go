@@ -33,7 +33,6 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/configuration"
-	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -174,27 +173,8 @@ var proxyStartCmd = &cobra.Command{
 		engineName, _ := cmd.Flags().GetString("engine")
 		address, _ := cmd.Flags().GetString("address")
 
-		// Resolve the CLI's auth + scope the same way `doppler run` does, unless an
-		// agent is named: then the proxy runs on that agent's own service token,
-		// project and config, with its state and config beside the profile.
-		var agent *proxy.AgentProfile
-		if agentName, _ := cmd.Flags().GetString("agent"); agentName != "" {
-			p, err := proxy.LoadAgent(configuration.UserConfigDir, agentName)
-			if err != nil {
-				utils.HandleError(err, "unable to load the agent")
-			}
-			agent = p
-		}
-		var localConfig models.ScopedOptions
-		if agent != nil {
-			localConfig = agentScopedConfig(cmd, agent)
-			// An agent from before the workplace was recorded gets it from its own
-			// token here, so the app can sort it with the rest. Best effort: the proxy
-			// starts either way.
-			_ = recordAgentWorkplace(configuration.UserConfigDir, agent, actorWorkplace(localConfig.APIHost.Value, utils.GetBool(localConfig.VerifyTLS.Value, true), localConfig.Token.Value))
-		} else {
-			localConfig = configuration.LocalConfig(cmd)
-		}
+		// Resolve the CLI's auth + scope the same way `doppler run` does.
+		localConfig := configuration.LocalConfig(cmd)
 		utils.RequireValue("token", localConfig.Token.Value)
 
 		// A config-scoped service token (dp.st.) carries its own project/config.
@@ -216,9 +196,6 @@ var proxyStartCmd = &cobra.Command{
 		// up front — on a fresh machine it doesn't exist yet, and the log file and
 		// scaffolded config are written into it before the engine's own MkdirAll.
 		dataDir := proxyDataDir()
-		if agent != nil {
-			dataDir = proxy.AgentDataDir(proxy.AgentDir(configuration.UserConfigDir, agent.Name))
-		}
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
 			utils.HandleError(err, "unable to create the proxy data directory")
 		}
@@ -237,9 +214,6 @@ var proxyStartCmd = &cobra.Command{
 		// Load the user-editable proxy config (scaffolding it, pre-filled with the
 		// Anthropic passthrough, on first run). The --passthrough flag appends.
 		proxyConfigPath, _ := cmd.Flags().GetString("proxy-config")
-		if proxyConfigPath == "" && agent != nil {
-			proxyConfigPath = proxy.AgentConfigPath(proxy.AgentDir(configuration.UserConfigDir, agent.Name))
-		}
 		if proxyConfigPath == "" {
 			proxyConfigPath = proxyConfigPathFor(cmd)
 		}
@@ -462,7 +436,6 @@ func engineOptions(cfg *proxy.ProxyConfig, in proxyStartInputs) (proxy.Options, 
 
 func init() {
 	proxyStartCmd.Flags().String("engine", "masked-hash", "proxy engine to run")
-	proxyStartCmd.Flags().String("agent", "", "run the proxy for a named agent: its service token, project, config, proxy config and state")
 	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on. Overrides listen_address in the proxy config")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default <data-dir>/proxy.log)")
 	proxyStartCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml, scaffolded on first run)")

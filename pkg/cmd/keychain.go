@@ -29,8 +29,8 @@ import (
 
 // securityTool runs the security tool of macOS. Adding a trusted certificate puts a
 // prompt of macOS on screen, and with nobody to answer it the tool would wait for good,
-// so it gets half a minute. It is a variable so that the tests of this package put a
-// stand-in here and never reach a real keychain.
+// so it gets half a minute. It is a variable so that a test can put a stand-in here
+// and never reach a real keychain.
 var securityTool = func(args ...string) ([]byte, error) {
 	return utils.CommandOutput(append([]string{"/usr/bin/security"}, args...), 30*time.Second)
 }

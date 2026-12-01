@@ -114,7 +114,7 @@ func unquoteValue(s string) (string, int) {
 
 // RunEnv is what the environment of an agent run on the host is built from.
 type RunEnv struct {
-	// Base is the environment `agent run` itself was started with.
+	// Base is the environment the CLI itself was started with.
 	Base []string
 	// AgentEnv is the proxy's agent.env as ParseAgentEnv returns it: the proxy address,
 	// the CA paths and a placeholder for each secret.
@@ -122,8 +122,8 @@ type RunEnv struct {
 	// CAFiles are the files of trusted roots written for this run. Each of their
 	// variables is pointed at its file, over the entry agent.env has for it.
 	CAFiles []CAFile
-	// Config is the agent's proxy config, empty without a named agent. It is read for
-	// the region of its AWS signing pairs.
+	// Config is the proxy config the run uses. It is read for the region of its AWS
+	// signing pairs.
 	Config *ProxyConfig
 }
 

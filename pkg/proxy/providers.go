@@ -18,7 +18,6 @@ package proxy
 
 import (
 	"path/filepath"
-	"slices"
 )
 
 // The hosts each known agent needs to reach its own provider: the API itself plus the
@@ -32,25 +31,6 @@ var providerHosts = map[string][]string{
 	"aider":  {"api.openai.com", "api.anthropic.com"},
 }
 
-// KnownAgents are the values the agent field accepts: the provider families the proxy
-// knows hosts for, plus "other" for anything else.
-var KnownAgents = []string{"claude", "codex", "gemini", "aider", "other"}
-
-// IsKnownAgent reports whether s is one of KnownAgents.
-func IsKnownAgent(s string) bool {
-	return slices.Contains(KnownAgents, s)
-}
-
-// AgentProgram returns the program an agent of this kind runs. providerHosts is keyed
-// by that program, so a kind it knows is its own program. "other" and a profile with no
-// kind run claude.
-func AgentProgram(agent string) string {
-	if _, known := providerHosts[agent]; known {
-		return agent
-	}
-	return "claude"
-}
-
 // ProviderHosts returns the passthrough hosts for the agent a command runs, by the
 // program's basename, or nil for a program the proxy does not know.
 func ProviderHosts(command []string) []string {
@@ -58,15 +38,6 @@ func ProviderHosts(command []string) []string {
 		return nil
 	}
 	return hostsFor(filepath.Base(command[0]))
-}
-
-// ProviderHostsFor returns the passthrough hosts for an agent profile: by the agent
-// field when it is set, otherwise by the command's program, for older profiles.
-func ProviderHostsFor(agent string, command []string) []string {
-	if agent != "" {
-		return hostsFor(agent)
-	}
-	return ProviderHosts(command)
 }
 
 func hostsFor(key string) []string {
