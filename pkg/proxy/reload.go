@@ -19,6 +19,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -307,19 +308,37 @@ func (w *FilesWatcher) Watch(ctx context.Context, interval time.Duration, change
 }
 
 // ReloadOnChange is what a running proxy does when a watched file changes: it builds
-// the policy again and hands it to r. A state or policy file that does not load leaves
-// the running policy as it is and says why.
-func ReloadOnChange(r Reloader, b *PolicyBuilder, logf func(string, ...any)) func() {
+// the policy again and hands it to r. initial is the policy the proxy started with.
+//
+// A file that does not load leaves the running policy as it is and says why, with one
+// exception: when the link has moved to a config whose policy file does not load, the
+// link is served with no config, as proxy start does, so it never keeps the values of
+// the config it left.
+func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, logf func(string, ...any)) func() {
+	served := servedConfigID(initial)
 	return func() {
 		policy, err := b.Build()
-		if err != nil {
+		var fileErr *PolicyFileError
+		if errors.As(err, &fileErr) && fileErr.Config.ID != served {
+			logf("agent-proxy: %v. The link is served with no config until the file loads", fileErr)
+		} else if err != nil {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
 			return
 		}
 		if err := r.Reload(policy); err != nil {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
+			return
 		}
+		served = servedConfigID(policy)
 	}
+}
+
+// servedConfigID is the ID of the config a policy serves, or "" for none.
+func servedConfigID(p agentproxy.Policy) string {
+	if len(p.Configs) == 0 {
+		return ""
+	}
+	return p.Configs[0].ID
 }
 
 // LabelOf names a policy's served configs for a log line.

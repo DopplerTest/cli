@@ -67,6 +67,9 @@ running proxy serves the new config's values without a restart.`,
 		if err != nil {
 			utils.HandleError(err)
 		}
+		if _, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath(entry.ID)); err != nil {
+			utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so a running proxy serves this link with no config until it does: %v", entry.Label(), err))
+		}
 		if utils.OutputJSON {
 			printer.JSON(proxyConfigViewOf(state, entry))
 			return

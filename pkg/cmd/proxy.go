@@ -211,7 +211,7 @@ var proxyStartCmd = &cobra.Command{
 		}
 
 		if reloader, ok := engine.(proxy.Reloader); ok {
-			reload := proxy.ReloadOnChange(reloader, builder, logger.Printf)
+			reload := proxy.ReloadOnChange(reloader, builder, policy, logger.Printf)
 			reported := address
 			go watcher.Watch(ctx, configCheckInterval, func() {
 				reload()

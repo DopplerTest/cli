@@ -104,3 +104,23 @@ func placeholderOf(t *testing.T, env []byte, name string) string {
 	t.Fatalf("%s is not in %s", name, env)
 	return ""
 }
+
+func TestProxyUseWarnsOfAConfigThatDoesNotLoad(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	t.Setenv("HOME", home)
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath("cfg-web-prd"), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLI(t, home, "proxy", "use", "web/prd")
+	if run.code != 0 || !strings.Contains(run.stderr, "serves this link with no config") {
+		t.Fatalf("use exited %d: %s", run.code, run.stderr)
+	}
+}

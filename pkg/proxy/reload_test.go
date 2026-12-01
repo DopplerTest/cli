@@ -186,9 +186,13 @@ func watchState(t *testing.T, r Reloader, logf func(string, ...any)) {
 	t.Helper()
 	b := &PolicyBuilder{}
 	w := NewFilesWatcher(ServedFiles)
+	initial, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go w.Watch(ctx, 5*time.Millisecond, ReloadOnChange(r, b, logf), func(string) {})
+	go w.Watch(ctx, 5*time.Millisecond, ReloadOnChange(r, b, initial, logf), func(string) {})
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -282,5 +286,26 @@ func TestBuildLogsTheIgnoredKeysOnce(t *testing.T) {
 	}
 	if lines != 1 {
 		t.Fatalf("the ignored key was logged %d times", lines)
+	}
+}
+
+// A link moved to a config whose policy file does not load is served with no config,
+// so it never keeps the values of the config it left.
+func TestMovingTheLinkToAConfigThatDoesNotLoadServesNothing(t *testing.T) {
+	s := twoConfigState(t)
+	if err := WriteFileAtomic(ConfigPolicyPath("cfg-b"), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeReloader{}
+	watchState(t, r, t.Logf)
+
+	s.Links[0].Config = "cfg-b"
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a reload", func() bool { return r.count() > 0 })
+	p := r.last()
+	if len(p.Configs) != 0 || len(p.Links) != 1 || p.Links[0].ConfigID != "cfg-b" {
+		t.Fatalf("reloaded policy = %+v, want the link on cfg-b and no config", p)
 	}
 }
