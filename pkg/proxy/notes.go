@@ -24,7 +24,7 @@ import (
 	"strings"
 )
 
-// The notes the agent is given at the start of a run live in agent_notes.md so the
+// The notes the agent is given at the start of a run live in notes.md so the
 // prose is reviewed as prose. They say enough to do real work accurately, and nothing
 // that helps an agent misbehave: what a placeholder is and how to use one, which
 // destination each secret may reach, and what a refusal looks like and the one correct
@@ -37,7 +37,7 @@ import (
 // placeholders keep a real value from the agent, so the notes must not suggest one.
 // TestAgentNotesNeverHelpAnAgentMisbehave holds that line.
 //
-//go:embed agent_notes.md
+//go:embed notes.md
 var agentNotesTemplate string
 
 const bindingsPlaceholder = "{{bindings}}"

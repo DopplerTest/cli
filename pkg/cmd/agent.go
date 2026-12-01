@@ -23,7 +23,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
@@ -31,7 +30,6 @@ import (
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	agentproxy "github.com/DopplerTest/agent-proxy"
-	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
 )
 
@@ -107,36 +105,6 @@ func proxyAddress(entries []string) string {
 		return ""
 	}
 	return proxyURL.Host
-}
-
-// securityTool runs the security tool of macOS. Adding a trusted certificate puts a
-// prompt of macOS on screen, and with nobody to answer it the tool would wait for good,
-// so it gets half a minute. It is a variable so that the tests of this package put a
-// stand-in here and never reach a real keychain.
-var securityTool = func(args ...string) ([]byte, error) {
-	return utils.CommandOutput(append([]string{"/usr/bin/security"}, args...), 30*time.Second)
-}
-
-func loginKeychain() proxy.Keychain {
-	return proxy.Keychain{GOOS: runtime.GOOS, Security: securityTool}
-}
-
-// trustProxyCA has macOS trust the proxy's CA, for the tools that read no certificate
-// variable there. The command runs whether or not that worked.
-func trustProxyCA(caPath string, disabled bool) {
-	added, err := loginKeychain().TrustCA(caPath, proxy.CATrust{
-		OnTerminal: isatty.IsTerminal(os.Stdin.Fd()),
-		Disabled:   disabled,
-		Announce: func() {
-			utils.Log("Adding the proxy's CA to your login keychain, so that tools which read the system trust store (gh, go, terraform) accept the proxy's certificates. macOS will ask you to allow it. Use --no-ca-trust to skip this step.")
-		},
-	})
-	if err != nil {
-		utils.LogWarning(fmt.Sprintf("The proxy's CA was not added to your login keychain (%v). The command still runs, and tools that read the system trust store may report a certificate error. Use --no-ca-trust to skip this step.", err))
-	}
-	if added {
-		utils.Log("Added the proxy's CA to your login keychain. It stays trusted after this run.")
-	}
 }
 
 // forgetProxyCA takes an agent's CA out of the login keychain again. The agent is
