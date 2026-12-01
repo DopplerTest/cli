@@ -33,7 +33,7 @@ require (
 )
 
 require (
-	github.com/DopplerTest/agent-proxy v0.1.19-0.20261201055406-c43f22759b74
+	github.com/DopplerTest/agent-proxy v0.1.19-0.20261201104929-358254e07e9c
 	github.com/asaskevich/govalidator v0.0.0-20210307081110-f21760c49a8d // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect

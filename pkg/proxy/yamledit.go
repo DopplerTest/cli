@@ -227,6 +227,7 @@ func ruleNode(rule agentproxy.Rule) *yaml.Node {
 		setMapValue(m, "expires", scalar(rule.Expires.UTC().Format(time.RFC3339)))
 		setMapValue(m, "grant", scalar(rule.Grant))
 		setMapValue(m, "run", scalar(rule.Run))
+		setMapValue(m, "link", scalar(rule.Link))
 	}
 	return m
 }
@@ -330,8 +331,8 @@ func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
 // rule.Run honors for the requests of one task, starting at its first use, or not at
 // all after rule.Expires.
 func AddGrant(configID, secret string, rule agentproxy.Rule) error {
-	if !rule.Once || rule.Grant == "" || rule.Run == "" || rule.Expires.IsZero() {
-		return errors.New("a grant needs once, expires, grant and run")
+	if !rule.Once || rule.Grant == "" || rule.Run == "" || rule.Link == "" || rule.Expires.IsZero() {
+		return errors.New("a grant needs once, expires, grant, run and link")
 	}
 	if err := checkRule(secret, rule); err != nil {
 		return err

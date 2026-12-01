@@ -97,18 +97,36 @@ func TestProxyRulesAddAtTheSameTime(t *testing.T) {
 func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
 	api, server := newFakeDoppler(t)
 	api.add("web", "dev", "cfg-web-dev", map[string]string{"VERCEL_TOKEN": "v"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"VERCEL_TOKEN": "p"})
 	home := t.TempDir()
-	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
-		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
 	}
-	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com"); run.code == 0 || !strings.Contains(run.stderr, "Proxy not running") {
+	t.Setenv("HOME", home)
+	state, err := proxy.LoadState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := state.GlobalLink
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--link", link); run.code == 0 || !strings.Contains(run.stderr, "Proxy not running") {
 		t.Fatalf("allow-once with no proxy exited %d: %s", run.code, run.stderr)
 	}
 	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
-	t.Setenv("HOME", home)
 	info, _, _ := proxy.ReadLock()
 
-	run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "post", "--json")
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com"); run.code == 0 || !strings.Contains(run.stderr, `"link" not set`) {
+		t.Fatalf("allow-once with no --link exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--link", "lnk_99999999"); run.code == 0 || !strings.Contains(run.stderr, "there is no link lnk_99999999") {
+		t.Fatalf("allow-once with an unknown link exited %d: %s", run.code, run.stderr)
+	}
+	// The global link uses web/dev, so a grant in web/prd for it would allow nothing.
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/prd", "VERCEL_TOKEN", "--host", "api.vercel.com", "--link", link); run.code == 0 || !strings.Contains(run.stderr, "uses web/dev, not web/prd") {
+		t.Fatalf("allow-once for a link of another config exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "post", "--link", link, "--json")
 	if run.code != 0 {
 		t.Fatalf("allow-once exited %d: %s", run.code, run.stderr)
 	}
@@ -117,7 +135,7 @@ func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	expires, err := time.Parse(time.RFC3339, grant.Expires)
-	if err != nil || grant.Run != info.Run || !strings.HasPrefix(grant.Grant, "g_") || grant.Methods[0] != "POST" ||
+	if err != nil || grant.Run != info.Run || grant.Link != link || !strings.HasPrefix(grant.Grant, "g_") || grant.Methods[0] != "POST" ||
 		time.Until(expires) < 30*time.Second || time.Until(expires) > 70*time.Second {
 		t.Fatalf("allow-once printed %+v (%v)", grant, err)
 	}
@@ -125,7 +143,7 @@ func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || !rules[0].Once || rules[0].Grant != grant.Grant || rules[0].Run != info.Run {
+	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || !rules[0].Once || rules[0].Grant != grant.Grant || rules[0].Run != info.Run || rules[0].Link != link {
 		t.Fatalf("VERCEL_TOKEN rules = %+v", rules)
 	}
 	waitUntil(t, "the running proxy to reload the grant", func() bool {

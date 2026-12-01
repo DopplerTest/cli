@@ -211,7 +211,7 @@ func TestAddAndRemoveGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	grant := agentproxy.Rule{Host: "api.vercel.com", Methods: []string{"POST"}, Once: true,
-		Expires: time.Date(2026, 12, 1, 18, 10, 0, 0, time.UTC), Grant: "g_0001", Run: "r_1f2e3d4c"}
+		Expires: time.Date(2026, 12, 1, 18, 10, 0, 0, time.UTC), Grant: "g_0001", Run: "r_1f2e3d4c", Link: "lnk_00000001"}
 	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +220,7 @@ func TestAddAndRemoveGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	rules := cfg.Bindings["VERCEL_TOKEN"]
-	if len(rules) != 2 || !rules[1].Once || rules[1].Grant != "g_0001" || rules[1].Run != "r_1f2e3d4c" || !rules[1].Expires.Equal(grant.Expires) {
+	if len(rules) != 2 || !rules[1].Once || rules[1].Grant != "g_0001" || rules[1].Run != "r_1f2e3d4c" || rules[1].Link != "lnk_00000001" || !rules[1].Expires.Equal(grant.Expires) {
 		t.Fatalf("VERCEL_TOKEN rules = %+v", rules)
 	}
 	// Removing the standing rule leaves the grant, and the other way round.
@@ -248,13 +248,19 @@ func TestAddAndRemoveGrant(t *testing.T) {
 	if err := AddGrant("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "api.vercel.com", Once: true}); err == nil {
 		t.Fatal("a grant with no expiry, grant ID or run was added")
 	}
+	// The proxy never matches a grant with no link, so one is not written.
+	noLink := grant
+	noLink.Link = ""
+	if err := AddGrant("cfg-1", "VERCEL_TOKEN", noLink); err == nil {
+		t.Fatal("a grant with no link was added")
+	}
 	assertKept(t, path)
 }
 
 func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
 	path := policyFixture(t)
 	standing := agentproxy.Rule{Host: "api.vercel.com"}
-	grant := agentproxy.Rule{Host: "api.vercel.com", Once: true, Expires: time.Now().Add(time.Minute), Grant: "g_0002", Run: "r_00000001"}
+	grant := agentproxy.Rule{Host: "api.vercel.com", Once: true, Expires: time.Now().Add(time.Minute), Grant: "g_0002", Run: "r_00000001", Link: "lnk_00000001"}
 	if err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
 		t.Fatal(err)
 	}

@@ -172,6 +172,7 @@ type proxyGrantView struct {
 	Grant   string   `json:"grant"`
 	Expires string   `json:"expires"`
 	Run     string   `json:"run"`
+	Link    string   `json:"link"`
 }
 
 var proxyRulesAllowOnceCmd = &cobra.Command{
@@ -180,8 +181,10 @@ var proxyRulesAllowOnceCmd = &cobra.Command{
 	Long: `Write an Allow Once grant: the running proxy allows the secret to the host from its
 first use until the first quiet gap, with a hard cap. A grant that is not used
 lapses after --expires-in, and a grant never outlives the proxy run it was made
-for. Remove it with rules remove --grant when the proxy reports grant_ended.`,
-	Example: `doppler proxy rules allow-once web/dev VERCEL_TOKEN --host api.vercel.com --method POST`,
+for. It allows only the requests of --link, the link of the binding_denied event
+it approves. Remove it with rules remove --grant when the proxy reports
+grant_ended.`,
+	Example: `doppler proxy rules allow-once web/dev VERCEL_TOKEN --host api.vercel.com --method POST --link lnk_4c1d9e02`,
 	Args:    cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
 		state, err := proxy.LoadState()
@@ -189,6 +192,17 @@ for. Remove it with rules remove --grant when the proxy reports grant_ended.`,
 			utils.HandleError(err)
 		}
 		entry := addedConfig(cmd, state, args[0])
+		linkID, _ := cmd.Flags().GetString("link")
+		link, ok := state.FindLink(linkID)
+		if !ok {
+			utils.HandleError(fmt.Errorf("there is no link %s", linkID))
+		}
+		// The proxy matches a grant only on a link that uses the config it is written
+		// in, so a grant for a link that uses another config would allow nothing.
+		if link.Config != entry.ID {
+			other, _ := state.FindConfig(link.Config)
+			utils.HandleError(fmt.Errorf("link %s uses %s, not %s", link.ID, other.Label(), entry.Label()))
+		}
 		info, running, err := proxy.ReadLock()
 		if err != nil {
 			utils.HandleError(err)
@@ -207,7 +221,7 @@ for. Remove it with rules remove --grant when the proxy reports grant_ended.`,
 			utils.HandleError(errors.New("--expires-in must be more than zero"))
 		}
 		rule := ruleFromFlags(cmd)
-		rule.Once, rule.Grant, rule.Run = true, grant, info.Run
+		rule.Once, rule.Grant, rule.Run, rule.Link = true, grant, info.Run, link.ID
 		rule.Expires = time.Now().UTC().Add(expiresIn).Truncate(time.Second)
 		if err := proxy.AddGrant(entry.ID, args[1], rule); err != nil {
 			utils.HandleError(err)
@@ -215,7 +229,7 @@ for. Remove it with rules remove --grant when the proxy reports grant_ended.`,
 		view := proxyGrantView{
 			Config: entry.ID, Label: entry.Label(), Secret: args[1], Host: rule.Host,
 			Paths: append([]string{}, rule.Paths...), Methods: append([]string{}, rule.Methods...),
-			Grant: grant, Expires: rule.Expires.Format(time.RFC3339), Run: info.Run,
+			Grant: grant, Expires: rule.Expires.Format(time.RFC3339), Run: info.Run, Link: link.ID,
 		}
 		if utils.OutputJSON {
 			printer.JSON(view)
@@ -243,6 +257,8 @@ func init() {
 	}
 	_ = proxyRulesAddCmd.MarkFlagRequired("host")
 	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("host")
+	proxyRulesAllowOnceCmd.Flags().String("link", "", "the link whose requests the grant allows, by ID")
+	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("link")
 	proxyRulesRemoveCmd.Flags().String("grant", "", "the ID of an Allow Once grant to remove, in place of --host")
 	proxyRulesAllowOnceCmd.Flags().String("grant", "", "an ID for the grant (default a new one)")
 	proxyRulesAllowOnceCmd.Flags().Duration("expires-in", time.Minute, "how long an unused grant lasts")
