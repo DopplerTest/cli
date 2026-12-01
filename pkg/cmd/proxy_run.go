@@ -32,9 +32,12 @@ var proxyRunCmd = &cobra.Command{
 	Use:   "run -- <command> [args]",
 	Short: "Run a command through the proxy",
 	Long: `Run a command with the environment proxy env prints: the proxy address with the
-link's token, the CA files, and the link's placeholders. The command gets no
-DOPPLER_TOKEN. On macOS, when run from a terminal, the proxy's CA is added to the
-login keychain on the first run unless --no-ca-trust is given.`,
+link's token, the CA files, and the link's placeholders. Your own DOPPLER_TOKEN is
+never passed on. In its place the command gets a placeholder for the config's
+read-only service token, which the proxy exchanges only toward the Doppler API, or
+the config's own secret named DOPPLER_TOKEN when it has one. On macOS, when run from
+a terminal, the proxy's CA is added to the login keychain on the first run unless
+--no-ca-trust is given.`,
 	Example: "doppler proxy run -- claude",
 	Args:    cobra.MinimumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {

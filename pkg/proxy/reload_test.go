@@ -21,10 +21,12 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DopplerHQ/cli/pkg/models"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
@@ -278,7 +280,11 @@ func TestBuildLogsTheIgnoredKeysOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	var lines int
-	b := &PolicyBuilder{Logf: func(string, ...any) { lines++ }}
+	b := &PolicyBuilder{Logf: func(format string, _ ...any) {
+		if strings.Contains(format, "is not read from") {
+			lines++
+		}
+	}}
 	for i := 0; i < 3; i++ {
 		if _, err := b.Build(); err != nil {
 			t.Fatal(err)
@@ -307,5 +313,73 @@ func TestMovingTheLinkToAConfigThatDoesNotLoadServesNothing(t *testing.T) {
 	p := r.last()
 	if len(p.Configs) != 0 || len(p.Links) != 1 || p.Links[0].ConfigID != "cfg-b" {
 		t.Fatalf("reloaded policy = %+v, want the link on cfg-b and no config", p)
+	}
+}
+
+func TestBuildPassesTheConfigsServiceToken(t *testing.T) {
+	twoConfigState(t)
+	if err := WriteFileAtomic(ConfigTokenPath("cfg-a"), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: "http://127.0.0.1:8123"}}}
+	p, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Configs[0].ServiceToken != "dp.st.dev.abc" || p.Configs[0].APIHost != "127.0.0.1:8123" {
+		t.Fatalf("service token %q, API host %q", p.Configs[0].ServiceToken, p.Configs[0].APIHost)
+	}
+	if !slices.Contains(ServedFiles(), ConfigTokenPath("cfg-a")) {
+		t.Fatal("the served config's token file is not watched, so a rotation would not reach the proxy")
+	}
+}
+
+func TestAPIHostOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://api.doppler.com":      "api.doppler.com",
+		"https://api.doppler.com:443":  "api.doppler.com",
+		"https://api.example.com:8443": "api.example.com:8443",
+		"http://127.0.0.1:8123":        "127.0.0.1:8123",
+		"http://localhost":             "localhost:80",
+		"http://localhost:80":          "localhost:80",
+		"":                             "api.doppler.com",
+		"not a url":                    "",
+	} {
+		if got := APIHostOf(in); got != want {
+			t.Errorf("APIHostOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestBuildGivesNoServiceTokenItCannotUse(t *testing.T) {
+	twoConfigState(t)
+	var logged []string
+	b := &PolicyBuilder{
+		Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: "https://api.doppler.com"}},
+		Logf: func(format string, args ...any) { logged = append(logged, format) },
+	}
+	for i := 0; i < 3; i++ {
+		p, err := b.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Configs[0].ServiceToken != "" || p.Configs[0].APIHost != "" {
+			t.Fatalf("with no token file the policy has token %q, host %q", p.Configs[0].ServiceToken, p.Configs[0].APIHost)
+		}
+	}
+	if len(logged) != 1 {
+		t.Fatalf("the missing token file was logged %d times: %q", len(logged), logged)
+	}
+
+	if err := WriteFileAtomic(ConfigTokenPath("cfg-a"), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	b.Base.APIHost.Value = "not a url"
+	p, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Configs[0].ServiceToken != "" || p.Configs[0].APIHost != "" {
+		t.Fatalf("with no API host the policy has token %q, host %q", p.Configs[0].ServiceToken, p.Configs[0].APIHost)
 	}
 }

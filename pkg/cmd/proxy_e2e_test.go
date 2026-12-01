@@ -19,6 +19,7 @@ package cmd
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http"
@@ -152,5 +153,127 @@ func TestProxyEndToEnd(t *testing.T) {
 	}
 	if got := echo.last(); got != "Bearer ghp_prd_value" {
 		t.Fatalf("after proxy use the echo server received %q, want web/prd's real value", got)
+	}
+}
+
+// dopplerBehindProxy adds web/dev with secrets to a proxy in a new home folder that
+// reaches an HTTPS fake Doppler API, starts the proxy, and waits for the link's env file.
+func dopplerBehindProxy(t *testing.T, secrets map[string]string) (*fakeDoppler, *httptest.Server, string) {
+	t.Helper()
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+	api := &fakeDoppler{configs: map[string]*fakeConfig{}}
+	server := httptest.NewTLSServer(api)
+	t.Cleanup(server.Close)
+	api.add("web", "dev", "cfg-web-dev", secrets)
+	caPath := filepath.Join(t.TempDir(), "api-ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(upstreamCAEnv, caPath)
+
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev", "--no-verify-tls"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--engine", "e2e-upstream", "--allow-private-egress", "--api-host", server.URL, "--no-verify-tls")
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the link's env file", func() bool {
+		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		return strings.Contains(string(env), "DOPPLER_TOKEN=")
+	})
+	return api, server, home
+}
+
+// childCallsDoppler runs curl through proxy run against the fake API's secrets
+// endpoint with the child's DOPPLER_TOKEN, and returns that token, curl's exit code
+// and the reply.
+func childCallsDoppler(t *testing.T, home, apiURL string) (token string, code int, reply string) {
+	t.Helper()
+	dir := t.TempDir()
+	tokenOut, replyOut := filepath.Join(dir, "token"), filepath.Join(dir, "reply")
+	run := runCLIIn(t, home, home, nil, "proxy", "run", "--no-ca-trust", "--", "sh", "-c",
+		`printf %s "$DOPPLER_TOKEN" > "$0"; curl -sS --fail --noproxy "" -H "Authorization: Bearer $DOPPLER_TOKEN" "$2/v3/configs/config/secrets?marker=child" > "$1"`,
+		tokenOut, replyOut, apiURL)
+	tokenData, _ := os.ReadFile(tokenOut)
+	replyData, _ := os.ReadFile(replyOut)
+	return string(tokenData), run.code, string(replyData)
+}
+
+func TestProxyRunGivesTheChildAPlaceholderForTheServiceToken(t *testing.T) {
+	api, server, home := dopplerBehindProxy(t, map[string]string{"GITHUB_TOKEN": "ghp_dev_value"})
+	token, code, reply := childCallsDoppler(t, home, server.URL)
+	if !strings.HasPrefix(token, "dp.mask.") {
+		t.Fatalf("the child's DOPPLER_TOKEN is %q, want a placeholder", token)
+	}
+	if code != 0 {
+		t.Fatalf("curl to the Doppler API through the proxy exited %d", code)
+	}
+	api.mu.Lock()
+	var seen string
+	for _, req := range api.secretRequests {
+		if strings.Contains(req, "marker=child") {
+			seen = req
+		}
+	}
+	api.mu.Unlock()
+	if !strings.HasSuffix(seen, " dp.st.dev.svca") {
+		t.Fatalf("the API received %q, want the config's real service token", seen)
+	}
+	var body struct {
+		Secrets map[string]struct {
+			Computed string `json:"computed"`
+		} `json:"secrets"`
+	}
+	if err := json.Unmarshal([]byte(reply), &body); err != nil {
+		t.Fatalf("reply %q: %v", reply, err)
+	}
+	if got := body.Secrets["GITHUB_TOKEN"].Computed; !strings.HasPrefix(got, "dp.mask.") || strings.Contains(reply, "ghp_dev_value") {
+		t.Fatalf("the reply reached the child with GITHUB_TOKEN = %q:\n%s", got, reply)
+	}
+
+	// A rotated token reaches the running proxy, and the same placeholder carries it.
+	if run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", server.URL, "--no-verify-tls"); run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	waitUntil(t, "the API to receive the rotated token", func() bool {
+		rotated, code, _ := childCallsDoppler(t, home, server.URL)
+		if rotated != token {
+			t.Fatalf("the placeholder changed from %q to %q", token, rotated)
+		}
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		last := api.secretRequests[len(api.secretRequests)-1]
+		return code == 0 && strings.Contains(last, "marker=child") && strings.HasSuffix(last, " dp.st.dev.svcb")
+	})
+}
+
+// A config's own secret named DOPPLER_TOKEN wins over its service token.
+func TestProxyRunGivesAConfigsOwnDopplerTokenSecret(t *testing.T) {
+	api, server, home := dopplerBehindProxy(t, map[string]string{"DOPPLER_TOKEN": "dp.st.someone.elses"})
+	token, code, _ := childCallsDoppler(t, home, server.URL)
+	if !strings.HasPrefix(token, "dp.mask.") {
+		t.Fatalf("the child's DOPPLER_TOKEN is %q, want the secret's placeholder", token)
+	}
+	if code == 0 {
+		t.Fatal("the secret's placeholder reached the API, which its binding rules (none) do not allow")
+	}
+	api.mu.Lock()
+	for _, req := range api.secretRequests {
+		if strings.Contains(req, "marker=child") {
+			t.Errorf("the API received the child's request: %q", req)
+		}
+	}
+	api.mu.Unlock()
+	t.Setenv("HOME", home)
+	data, _ := os.ReadFile(proxy.EventsPath())
+	if !strings.Contains(string(data), `"type":"service_token_shadowed"`) {
+		t.Fatalf("no service_token_shadowed event:\n%s", data)
+	}
+	// The request reached the proxy and was refused under the secret's own rules, not as
+	// the service token.
+	if !strings.Contains(string(data), `"type":"binding_denied"`) || !strings.Contains(string(data), `"secret":"DOPPLER_TOKEN","method":"GET"`) {
+		t.Fatalf("no binding_denied event for DOPPLER_TOKEN:\n%s", data)
 	}
 }

@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -115,25 +117,36 @@ func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
 		Methods:     cfg.MethodConfigs(),
 		PassByValue: cfg.PassByValue,
 	}}
+	// The config's service token, which its links get a DOPPLER_TOKEN placeholder for,
+	// honored only toward the API host the config is read from.
+	if token, apiHost := b.serviceToken(*entry); token != "" && apiHost != "" {
+		policy.Configs[0].ServiceToken, policy.Configs[0].APIHost = token, apiHost
+	}
 	return policy, nil
 }
 
 // reportIgnored logs the keys of a policy file that are not read, once for each
 // version of that list, so a save of the file does not repeat the lines.
 func (b *PolicyBuilder) reportIgnored(path string, ignored []string) {
+	b.reportOnce(path, strings.Join(ignored, ","), func() {
+		for _, name := range ignored {
+			b.logf("agent-proxy: %s is not read from %s. Set it in %s", name, path, StatePath())
+		}
+	})
+}
+
+// reportOnce calls report when what has changed since the last call for key, so a
+// rebuild does not repeat a log line.
+func (b *PolicyBuilder) reportOnce(key, what string, report func()) {
 	b.mu.Lock()
 	if b.ignored == nil {
 		b.ignored = map[string]string{}
 	}
-	key := strings.Join(ignored, ",")
-	seen := b.ignored[path] == key
-	b.ignored[path] = key
+	last, seen := b.ignored[key]
+	b.ignored[key] = what
 	b.mu.Unlock()
-	if seen {
-		return
-	}
-	for _, name := range ignored {
-		b.logf("agent-proxy: %s is not read from %s. Set it in %s", name, path, StatePath())
+	if !seen || last != what {
+		report()
 	}
 }
 
@@ -153,6 +166,41 @@ func (b *PolicyBuilder) source(entry ConfigEntry) *servedSource {
 	}
 	b.sources[entry.ID] = s
 	return s
+}
+
+// serviceToken returns entry's service token and the API host it is read from, as
+// host or host:port. A token file that cannot be read, or an API host that is not a
+// URL, gives no token, so the config's links get no DOPPLER_TOKEN placeholder.
+func (b *PolicyBuilder) serviceToken(entry ConfigEntry) (string, string) {
+	data, err := os.ReadFile(ConfigTokenPath(entry.ID))
+	if err != nil {
+		b.reportOnce("token:"+entry.ID, err.Error(), func() {
+			b.logf("agent-proxy: the service token of %s cannot be read, so its links get no DOPPLER_TOKEN: %v", entry.Label(), err)
+		})
+		return "", ""
+	}
+	b.reportOnce("token:"+entry.ID, "", func() {})
+	return strings.TrimSpace(string(data)), APIHostOf(b.Base.APIHost.Value)
+}
+
+// APIHostOf is the host and port of an API URL such as https://api.doppler.com, with
+// the port left out only for https on 443.
+func APIHostOf(apiURL string) string {
+	if apiURL == "" {
+		apiURL = "https://api.doppler.com"
+	}
+	u, err := url.Parse(apiURL)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	// The library reads a bare host as port 443, so only https on 443 leaves the port out.
+	switch {
+	case u.Scheme == "https" && (u.Port() == "" || u.Port() == "443"):
+		return u.Hostname()
+	case u.Port() == "" && u.Scheme == "http":
+		return net.JoinHostPort(u.Hostname(), "80")
+	}
+	return u.Host
 }
 
 // keepSources drops the sources of configs no longer served.
@@ -227,13 +275,13 @@ func ServedConfig(state *ProxyState) (*ConfigEntry, bool) {
 	return state.FindConfig(link.Config)
 }
 
-// ServedFiles are the files a running proxy watches: proxy.yaml and the policy file
-// of the config it serves.
+// ServedFiles are the files a running proxy watches: proxy.yaml, and the policy file
+// and the token file of the config it serves, so a rotated token reaches the proxy.
 func ServedFiles() []string {
 	files := []string{StatePath()}
 	if state, err := LoadState(); err == nil {
 		if entry, ok := ServedConfig(state); ok {
-			files = append(files, ConfigPolicyPath(entry.ID))
+			files = append(files, ConfigPolicyPath(entry.ID), ConfigTokenPath(entry.ID))
 		}
 	}
 	return files

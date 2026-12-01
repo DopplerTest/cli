@@ -53,8 +53,8 @@ func TestProxyRunStartsTheCommandWithTheProxyEnv(t *testing.T) {
 	if got["HTTPS_PROXY"] != "http://doppler:"+link.Token+"@"+address {
 		t.Errorf("HTTPS_PROXY = %q", got["HTTPS_PROXY"])
 	}
-	if _, ok := got["DOPPLER_TOKEN"]; ok {
-		t.Errorf("the command was given DOPPLER_TOKEN=%q", got["DOPPLER_TOKEN"])
+	if token := got["DOPPLER_TOKEN"]; !strings.HasPrefix(token, "dp.mask.") {
+		t.Errorf("the command was given DOPPLER_TOKEN=%q, want the service token's placeholder and never the user's login", token)
 	}
 }
 

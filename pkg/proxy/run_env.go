@@ -250,7 +250,9 @@ func joinCertificates(files ...[]byte) []byte {
 const loopbackNoProxy = "localhost,127.0.0.1,::1"
 
 // dopplerTokenEnv names the user's own Doppler token. An agent that held it could read
-// the real secrets straight from the Doppler API, so Base never passes it on.
+// the real secrets straight from the Doppler API, so Base never passes it on. The link's
+// env file brings its own DOPPLER_TOKEN: usually a placeholder for the config's
+// read-only service token, which the proxy exchanges only toward the Doppler API.
 const dopplerTokenEnv = "DOPPLER_TOKEN"
 
 // Environ returns the environment the agent starts with. A later entry wins over an
