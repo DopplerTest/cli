@@ -137,7 +137,7 @@ type CAFile struct {
 
 // caBundleVars each name the only roots a client trusts. An OpenSSL client pointed at
 // the proxy's CA alone could verify no connection the proxy does not intercept.
-var caBundleVars = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO"}
+var caBundleVars = []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE"}
 
 // nodeExtraCAVar names roots Node adds to its own, so its file needs no system roots.
 const nodeExtraCAVar = "NODE_EXTRA_CA_CERTS"

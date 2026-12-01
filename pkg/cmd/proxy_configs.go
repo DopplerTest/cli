@@ -247,7 +247,17 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 }
 
 func alreadyAddedError(existing *proxy.ConfigEntry) error {
-	return fmt.Errorf("%s is already added to the proxy as %s", existing.Label(), existing.ID)
+	return &configAddedError{Entry: *existing}
+}
+
+// configAddedError is addProxyConfig's error for a config that is already added, which
+// may be under the name it had before a rename in Doppler.
+type configAddedError struct {
+	Entry proxy.ConfigEntry
+}
+
+func (e *configAddedError) Error() string {
+	return fmt.Sprintf("%s is already added to the proxy as %s", e.Entry.Label(), e.Entry.ID)
 }
 
 func init() {

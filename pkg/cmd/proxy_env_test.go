@@ -1,0 +1,252 @@
+/*
+Copyright © 2026 Doppler <support@doppler.com>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package cmd
+
+import (
+	"encoding/json"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/DopplerHQ/cli/pkg/proxy"
+)
+
+// runningProxy adds web/dev to a proxy in a new home folder, starts it, and waits for
+// the global link's env file.
+func runningProxy(t *testing.T) (home, apiURL string, link proxy.LinkEntry, address string) {
+	t.Helper()
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd"})
+	home = t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	address = freeAddress(t)
+	startProxy(t, home, address, "--api-host", server.URL)
+	link = readState(t, home).Links[0]
+	waitUntil(t, "the link's env file", func() bool {
+		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		return strings.Contains(string(env), "GITHUB_TOKEN=")
+	})
+	return home, server.URL, link, address
+}
+
+func proxyEnvJSON(t *testing.T, home string, args ...string) map[string]string {
+	t.Helper()
+	run := runCLI(t, home, append([]string{"proxy", "env", "--format", "json"}, args...)...)
+	if run.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	var env map[string]string
+	if err := json.Unmarshal([]byte(run.stdout), &env); err != nil {
+		t.Fatalf("proxy env printed %q: %v", run.stdout, err)
+	}
+	return env
+}
+
+func TestProxyEnvPrintsTheLinksAddressAndPlaceholders(t *testing.T) {
+	home, _, link, address := runningProxy(t)
+	env := proxyEnvJSON(t, home)
+
+	wantProxy := "http://doppler:" + link.Token + "@" + address
+	for _, name := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		if env[name] != wantProxy {
+			t.Errorf("%s = %q, want the proxy address with the link token", name, env[name])
+		}
+	}
+	if !strings.HasPrefix(env["GITHUB_TOKEN"], "dp.mask.") {
+		t.Errorf("GITHUB_TOKEN = %q, want a placeholder", env["GITHUB_TOKEN"])
+	}
+	for _, name := range []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE"} {
+		path := env[name]
+		if filepath.Dir(path) != proxy.LinkDir(link.ID) {
+			t.Errorf("%s = %q, want a file in the link's folder", name, path)
+			continue
+		}
+		if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "BEGIN CERTIFICATE") {
+			t.Errorf("%s names %s: %v", name, path, err)
+		}
+	}
+	if env["NODE_EXTRA_CA_CERTS"] != filepath.Join(proxyRoot(home), "ca.crt") {
+		t.Errorf("NODE_EXTRA_CA_CERTS = %q, want the proxy's CA", env["NODE_EXTRA_CA_CERTS"])
+	}
+	for name, value := range env {
+		if strings.Contains(value, "ghp_dev") {
+			t.Errorf("%s carries the real value", name)
+		}
+	}
+
+	envFormat := runCLI(t, home, "proxy", "env")
+	if envFormat.code != 0 || !strings.Contains(envFormat.stdout, `GITHUB_TOKEN="`+env["GITHUB_TOKEN"]+`"`) {
+		t.Errorf("env format exited %d: %s", envFormat.code, envFormat.stdout)
+	}
+	docker := runCLI(t, home, "proxy", "env", "--format", "docker")
+	if docker.code != 0 || !strings.Contains(docker.stdout, "\nGITHUB_TOKEN="+env["GITHUB_TOKEN"]+"\n") {
+		t.Errorf("docker format exited %d: %s", docker.code, docker.stdout)
+	}
+}
+
+func TestProxyEnvProxyHostAndCAPathChangeOnlyThoseParts(t *testing.T) {
+	home, _, link, address := runningProxy(t)
+	plain := proxyEnvJSON(t, home)
+	moved := proxyEnvJSON(t, home, "--proxy-host", "host.docker.internal", "--ca-path", "/run/doppler/ca.pem")
+
+	_, port, _ := net.SplitHostPort(address)
+	u, err := url.Parse(moved["HTTPS_PROXY"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if password, _ := u.User.Password(); u.Hostname() != "host.docker.internal" || u.Port() != port || password != link.Token {
+		t.Errorf("HTTPS_PROXY with --proxy-host = %q", moved["HTTPS_PROXY"])
+	}
+	caVars := []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "CODEX_CA_CERTIFICATE", "NODE_EXTRA_CA_CERTS"}
+	for _, name := range caVars {
+		if moved[name] != "/run/doppler/ca.pem" {
+			t.Errorf("%s with --ca-path = %q", name, moved[name])
+		}
+	}
+	for name, value := range plain {
+		if strings.HasSuffix(strings.ToUpper(name), "_PROXY") && name != "NO_PROXY" && name != "no_proxy" || contains(caVars, name) {
+			continue
+		}
+		if moved[name] != value {
+			t.Errorf("%s changed from %q to %q", name, value, moved[name])
+		}
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func TestProxyEnvWithNoConfigAdded(t *testing.T) {
+	home := t.TempDir()
+	run := runCLI(t, home, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "No config has been added. Run: ") || !strings.Contains(run.stderr, "proxy configs add -p <project> -c <config>") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+}
+
+func TestProxyEnvNeedsTheRunLockNotAnOpenPort(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	state := readState(t, home)
+	state.ListenAddress = listener.Addr().String()
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLI(t, home, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running. Start it first: ") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+}
+
+func TestProxyEnvAddsTheDirectorysSetupConfig(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	// The working directory a child sees has its links resolved, so the scopes are too.
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	devDir := filepath.Join(resolvedHome, "web-dev")
+	prdDir := filepath.Join(resolvedHome, "web-prd")
+	for dir, config := range map[string]string{devDir: "dev", prdDir: "prd"} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if run := runCLI(t, home, "configure", "set", "project=web", "config="+config, "--scope", dir); run.code != 0 {
+			t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+		}
+	}
+
+	// The login is passed as a flag: configure set token would write it to the
+	// system keychain.
+	run := runCLIIn(t, home, prdDir, nil, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "Added web/prd to the proxy") ||
+		!strings.Contains(run.stderr, "This directory is set up for web/prd, and the proxy serves web/dev. Run: ") ||
+		!strings.Contains(run.stderr, "proxy use web/prd, or pass --global") {
+		t.Fatalf("proxy env in a web/prd directory exited %d: %s", run.code, run.stderr)
+	}
+	if _, ok := readState(t, home).FindConfig("cfg-web-prd"); !ok {
+		t.Fatal("web/prd was not added")
+	}
+	if strings.Count(run.stderr, "\n") > 3 {
+		t.Errorf("more than the two expected lines on stderr: %q", run.stderr)
+	}
+
+	run = runCLI(t, home, "proxy", "env", "--dir", devDir, "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("proxy env for a web/dev directory exited %d, want the global link and the not-running error: %s", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, prdDir, nil, "proxy", "env", "--global")
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("proxy env --global exited %d: %s", run.code, run.stderr)
+	}
+}
+
+func TestProxyEnvFindsASetupConfigRenamedInDoppler(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	// The same config, renamed in Doppler after it was added.
+	api.add("web", "development", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	resolvedHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(resolvedHome, "web")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if run := runCLI(t, home, "configure", "set", "project=web", "config=development", "--scope", dir); run.code != 0 {
+		t.Fatalf("configure set exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLIIn(t, home, dir, nil, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "already added") {
+		t.Fatalf("proxy env exited %d, want the global link and the not-running error: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != 1 {
+		t.Fatalf("%d service tokens were created", len(api.tokenRequests))
+	}
+}
