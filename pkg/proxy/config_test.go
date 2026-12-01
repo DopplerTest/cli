@@ -518,41 +518,6 @@ config_overrides:
 	}
 }
 
-// SetMissingBindings rewrites only the one line, so comments and edits elsewhere survive.
-func TestSetMissingBindingsPreservesTheRestOfTheFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if _, _, err := LoadOrScaffold(path); err != nil {
-		t.Fatal(err)
-	}
-	before, _ := os.ReadFile(path)
-	if err := SetMissingBindings(path, MissingBindingsFail); err != nil {
-		t.Fatal(err)
-	}
-	after, _ := os.ReadFile(path)
-
-	cfg, err := parseProxyConfig(after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.MissingBindings != "fail" {
-		t.Errorf("missing_bindings = %q, want fail", cfg.MissingBindings)
-	}
-	// Exactly one line differs.
-	b, a := strings.Split(string(before), "\n"), strings.Split(string(after), "\n")
-	if len(b) != len(a) {
-		t.Fatalf("line count changed: %d -> %d", len(b), len(a))
-	}
-	diff := 0
-	for i := range b {
-		if b[i] != a[i] {
-			diff++
-		}
-	}
-	if diff != 1 {
-		t.Errorf("%d lines changed, want exactly 1", diff)
-	}
-}
-
 // The example lives in the header comment, above the bindings section, so binding_sync
 // never prunes it. It used to sit inside the section and vanished on the first start.
 func TestScaffoldExampleSurvivesSync(t *testing.T) {

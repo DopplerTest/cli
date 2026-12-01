@@ -72,45 +72,6 @@ func proxyConfigPathFor(cmd *cobra.Command) string {
 	return filepath.Join(proxyScopeDir(scope), proxyConfigFileName)
 }
 
-// proxySetupCmd is the guided path: pick the Doppler project and config for this
-// directory, scaffold the proxy config beside it, and choose the startup report.
-var proxySetupCmd = &cobra.Command{
-	Use:   "setup",
-	Short: "Pick a Doppler project and config for this directory and scaffold the proxy config",
-	Args:  cobra.NoArgs,
-	Run: func(cmd *cobra.Command, args []string) {
-		setup(cmd, args)
-
-		proxyConfigPath, _ := cmd.Flags().GetString("proxy-config")
-		if proxyConfigPath == "" {
-			proxyConfigPath = proxyConfigPathFor(cmd)
-		}
-		if err := os.MkdirAll(filepath.Dir(proxyConfigPath), 0o700); err != nil {
-			utils.HandleError(err, "unable to create the proxy config directory")
-		}
-		_, created, err := proxy.LoadOrScaffold(proxyConfigPath)
-		if err != nil {
-			utils.HandleError(err, "unable to load the proxy config")
-		}
-
-		if !utils.GetBoolFlag(cmd, "no-interactive") && !utils.GetBoolFlag(cmd, "no-prompt") {
-			modes := []string{proxy.MissingBindingsWarn, proxy.MissingBindingsFail, proxy.MissingBindingsIgnore}
-			chosen := utils.SelectPrompt("Report secrets with no binding at startup:", modes, proxy.MissingBindingsWarn)
-			if err := proxy.SetMissingBindings(proxyConfigPath, chosen); err != nil {
-				utils.HandleError(err, "unable to set missing_bindings")
-			}
-		}
-
-		if created {
-			utils.Log(fmt.Sprintf("Created proxy config: %s", proxyConfigPath))
-		} else {
-			utils.Log(fmt.Sprintf("Proxy config: %s", proxyConfigPath))
-		}
-		utils.Log("")
-		utils.Log(fmt.Sprintf("Next: set a host for each secret in that file, then `%s proxy start`", hintProgram(cmd)))
-	},
-}
-
 // proxyBindingsCmd adds a commented binding stub for every secret missing from the
 // config, and removes a stub for one that is gone. It is the on-demand form of
 // binding_sync, for a config that has sync turned off.
@@ -122,7 +83,7 @@ var proxyBindingsCmd = &cobra.Command{
 		localConfig := configuration.LocalConfig(cmd)
 		tokenIsConfigScoped := strings.HasPrefix(localConfig.Token.Value, "dp.st.")
 		if !tokenIsConfigScoped && (localConfig.EnclaveProject.Value == "" || localConfig.EnclaveConfig.Value == "") {
-			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s proxy setup`, pass --project and --config, or use a scoped service token", hintProgram(cmd)))
+			utils.HandleError(fmt.Errorf("no project/config selected. Run `%s setup`, pass --project and --config, or use a scoped service token", hintProgram(cmd)))
 		}
 
 		proxyConfigPath, _ := cmd.Flags().GetString("proxy-config")
@@ -130,7 +91,7 @@ var proxyBindingsCmd = &cobra.Command{
 			proxyConfigPath = proxyConfigPathFor(cmd)
 		}
 		if _, err := os.Stat(proxyConfigPath); err != nil {
-			utils.HandleError(fmt.Errorf("proxy config not found (%s). Run `%s proxy setup` first", proxyConfigPath, hintProgram(cmd)))
+			utils.HandleError(fmt.Errorf("proxy config not found (%s). Run `%s proxy start` first", proxyConfigPath, hintProgram(cmd)))
 		}
 
 		names, err := proxy.NewDopplerSource(localConfig).List(context.Background())
@@ -452,21 +413,10 @@ func init() {
 	if err := proxyStartCmd.RegisterFlagCompletionFunc("config", configNamesValidArgs); err != nil {
 		utils.HandleError(err)
 	}
-	proxySetupCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml)")
-	proxySetupCmd.Flags().StringP("project", "p", "", "project (e.g. backend)")
-	proxySetupCmd.Flags().StringP("config", "c", "", "config (e.g. dev)")
-	proxySetupCmd.Flags().Bool("no-interactive", false, "do not prompt for information")
-	proxySetupCmd.Flags().Bool("no-save-token", false, "do not save the token to the config when passed via flag or environment variable")
-	proxySetupCmd.Flags().Bool("no-prompt", false, "do not prompt for information")
-	if err := proxySetupCmd.Flags().MarkHidden("no-prompt"); err != nil {
-		utils.HandleError(err)
-	}
-
 	proxyBindingsCmd.Flags().String("proxy-config", "", "path to the proxy YAML config (default <data-dir>/<scope>/config.yaml)")
 	proxyBindingsCmd.Flags().StringP("project", "p", "", "project (e.g. backend)")
 	proxyBindingsCmd.Flags().StringP("config", "c", "", "config (e.g. dev)")
 
-	proxyCmd.AddCommand(proxySetupCmd)
 	proxyCmd.AddCommand(proxyBindingsCmd)
 	proxyCmd.AddCommand(proxyStartCmd)
 	rootCmd.AddCommand(proxyCmd)

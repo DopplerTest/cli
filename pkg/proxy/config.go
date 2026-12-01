@@ -526,23 +526,6 @@ func (c *ProxyConfig) SecretsWithoutBinding(names []string) []string {
 	return out
 }
 
-// SetMissingBindings rewrites the unbound_report line in the config at path, leaving the
-// rest of the file byte-identical so the operator's comments and edits survive.
-func SetMissingBindings(path, mode string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(string(data), "\n")
-	for i, l := range lines {
-		if strings.HasPrefix(l, "missing_bindings:") {
-			lines[i] = "missing_bindings: " + mode
-			return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
-		}
-	}
-	return fmt.Errorf("no missing_bindings line found in %s", path)
-}
-
 // PruneBindingStubs removes the commented stub for every secret in the bindings section
 // that is absent from names. It only ever removes a commented stub: a binding the
 // operator has uncommented is a destination they chose, so a secret that disappears
