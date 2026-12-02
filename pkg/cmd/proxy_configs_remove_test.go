@@ -93,7 +93,7 @@ func TestConfigsRemoveOfTheServedConfigNeedsUseFirst(t *testing.T) {
 
 func TestConfigsRemoveKeepsATokenItCouldNotRevokeAndRetriesIt(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
-	api.failRevoke = true
+	api.setFailRevoke(true)
 	run := removeConfig(t, home, apiURL, "web/prd")
 	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
 		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
@@ -106,7 +106,7 @@ func TestConfigsRemoveKeepsATokenItCouldNotRevokeAndRetriesIt(t *testing.T) {
 		t.Fatalf("the token kept for the revoke: %q, %v", token, err)
 	}
 
-	api.failRevoke = false
+	api.setFailRevoke(false)
 	api.add("api", "stg", "cfg-api-stg", map[string]string{})
 	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
 		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
@@ -217,7 +217,7 @@ func TestConfigsRotateRefusesAnotherWorkplacesConfig(t *testing.T) {
 
 func TestConfigsRotateKeepsAnOldTokenItCouldNotRevoke(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
-	api.failRevoke = true
+	api.setFailRevoke(true)
 	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
 	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
 		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)

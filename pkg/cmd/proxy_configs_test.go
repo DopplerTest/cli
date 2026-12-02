@@ -62,7 +62,22 @@ func newFakeDoppler(t *testing.T) (*fakeDoppler, *httptest.Server) {
 	f := &fakeDoppler{configs: map[string]*fakeConfig{}}
 	server := httptest.NewServer(f)
 	t.Cleanup(server.Close)
+	liveFakes = append(liveFakes, f)
+	t.Cleanup(func() { liveFakes = slices.DeleteFunc(liveFakes, func(other *fakeDoppler) bool { return other == f }) })
 	return f, server
+}
+
+// liveFakes are the fake APIs of the running test.
+var liveFakes []*fakeDoppler
+
+// settle takes and releases the fake's lock, which orders the test's own reads and
+// writes of the fake against its server, since the race detector cannot see the order
+// through the child process. Before a CLI run, it orders what the test did before the
+// run's requests. The fake answers a request only after it releases the lock, so after
+// the run has exited, it orders every change the run made before the test reads it.
+func (f *fakeDoppler) settle() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 }
 
 func (f *fakeDoppler) add(project, config, id string, secrets map[string]string) *fakeConfig {
@@ -71,6 +86,14 @@ func (f *fakeDoppler) add(project, config, id string, secrets map[string]string)
 	c := &fakeConfig{id: id, secrets: secrets}
 	f.configs[project+"/"+config] = c
 	return c
+}
+
+// setFailRevoke makes every token deletion fail, or stops that. Tests change it while
+// the server runs, so it takes the lock that ServeHTTP reads it under.
+func (f *fakeDoppler) setFailRevoke(fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failRevoke = fail
 }
 
 func (f *fakeDoppler) setSecret(project, config, name, value string) {
@@ -179,7 +202,13 @@ func runCLIIn(t *testing.T, home, dir string, env []string, args ...string) cliR
 	}), append([]string{runCLIEnv + "=1", "HOME=" + home}, env...)...)
 	var stdout, stderr bytes.Buffer
 	child.Stdout, child.Stderr = &stdout, &stderr
+	for _, f := range liveFakes {
+		f.settle()
+	}
 	err = child.Run()
+	for _, f := range liveFakes {
+		f.settle()
+	}
 	run := cliRun{stdout: stdout.String(), stderr: stderr.String()}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
