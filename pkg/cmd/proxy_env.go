@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
@@ -73,9 +74,19 @@ directory: the config its doppler setup scope names, or the global link.`,
 		case "docker":
 			fmt.Println(strings.Join(utils.MapToEnvFormat(changed, false), "\n"))
 		default:
-			fmt.Println(strings.Join(utils.MapToEnvFormat(changed, true), "\n"))
+			fmt.Println(strings.Join(shellExports(changed), "\n"))
 		}
 	},
+}
+
+// shellExports writes env as export lines that eval and source both read as the
+// literal values, set for the shell's child processes too.
+func shellExports(env map[string]string) []string {
+	var lines []string
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		lines = append(lines, fmt.Sprintf("export %s=%s", name, shellWord(env[name])))
+	}
+	return lines
 }
 
 // proxyRun is what a process needs to go through the proxy for one link.
