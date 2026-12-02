@@ -430,3 +430,24 @@ func TestProxyStartReportsAConfigItLeavesOut(t *testing.T) {
 		t.Fatalf("the left-out config's link got %d on CONNECT", status)
 	}
 }
+
+// proxy start syncs the binding stubs of each config it serves, so a secret added in
+// Doppler since configs add gets a stub to set a host on.
+func TestProxyStartSyncsTheBindingStubs(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	api.setSecret("web", "dev", "STRIPE_KEY", "sk_real")
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	t.Setenv("HOME", home)
+	policy, err := os.ReadFile(proxy.ConfigPolicyPath(readState(t, home).Configs[0].ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(policy), "STRIPE_KEY") {
+		t.Fatalf("the policy file has no stub for STRIPE_KEY:\n%s", policy)
+	}
+}

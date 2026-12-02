@@ -18,8 +18,12 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
@@ -502,4 +506,183 @@ func TestBuildGivesNoServiceTokenItCannotUse(t *testing.T) {
 	if p.Configs[0].ServiceToken != "" || p.Configs[0].APIHost != "" {
 		t.Fatalf("with no API host the policy has token %q, host %q", p.Configs[0].ServiceToken, p.Configs[0].APIHost)
 	}
+}
+
+// A config served for the first time on a reload, such as one the link has just
+// moved to with proxy use, gets its binding stubs and its names from Doppler, as a
+// config served at start does.
+func TestAReloadSyncsAConfigItServesForTheFirstTime(t *testing.T) {
+	s := twoConfigState(t)
+	api := &fakeSecretsAPI{secrets: map[string]string{"STRIPE_KEY": "sk_real", "DOPPLER_PROJECT": "shop", "DOPPLER_CONFIG": "prd"}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	if err := WriteFileAtomic(ConfigTokenPath("cfg-b"), []byte("dp.st.prd.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeReloader{}
+	var mu sync.Mutex
+	var logged []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}, Logf: logf}
+	watchWith(t, r, b, logf)
+
+	s.Links[0].Config = "cfg-b"
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a reload that serves cfg-b", func() bool {
+		if r.count() == 0 {
+			return false
+		}
+		_, ok := configSetOf(r.last(), "cfg-b")
+		return ok
+	})
+	waitFor(t, "a stub for STRIPE_KEY in cfg-b's policy file", func() bool { return hasStub("cfg-b", "STRIPE_KEY") })
+	waitFor(t, "cfg-b labelled with the names Doppler reports", func() bool {
+		state, err := LoadState()
+		c, _ := state.FindConfig("cfg-b")
+		return err == nil && c != nil && c.Label() == "shop/prd"
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(logged, func(line string) bool { return strings.Contains(line, "added binding stubs") }) {
+		t.Fatalf("logged %q", logged)
+	}
+}
+
+// hasStub reports whether the policy file of config id mentions name.
+func hasStub(id, name string) bool {
+	data, _ := os.ReadFile(ConfigPolicyPath(id))
+	return strings.Contains(string(data), name)
+}
+
+// secretsByToken is a secrets API that answers each config's service token with that
+// config's secrets. hold, when set, is called with the token before each answer.
+type secretsByToken struct {
+	secrets map[string]map[string]string
+	hold    func(token string)
+}
+
+func (s *secretsByToken) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if s.hold != nil {
+		s.hold(token)
+	}
+	out := map[string]any{}
+	for name, value := range s.secrets[token] {
+		out[name] = map[string]any{"raw": value, "computed": value}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "secrets": out})
+}
+
+// threeConfigState is twoConfigState with a third config, cfg-c, and a service token
+// for cfg-b and cfg-c, which the global link does not use.
+func threeConfigState(t *testing.T) *ProxyState {
+	t.Helper()
+	s := twoConfigState(t)
+	s.Configs = append(s.Configs, testConfig("cfg-c", "web", "stg"))
+	if err := ScaffoldPolicyFile(ConfigPolicyPath("cfg-c"), "deny"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveState(s); err != nil {
+		t.Fatal(err)
+	}
+	for id, token := range map[string]string{"cfg-b": "dp.st.b", "cfg-c": "dp.st.c"} {
+		if err := WriteFileAtomic(ConfigTokenPath(id), []byte(token+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+// A reload hands the proxy its new policy at once. The sync of a config it serves for
+// the first time lists that config's secrets afterwards, so a slow API does not keep
+// a moved link on the config it left.
+func TestAReloadIsNotHeldBackByTheSync(t *testing.T) {
+	s := threeConfigState(t)
+	release := make(chan struct{})
+	api := &secretsByToken{
+		secrets: map[string]map[string]string{"dp.st.b": {"B_KEY": "b"}},
+		hold:    func(string) { <-release },
+	}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}}
+	initial, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeReloader{}
+	reload := ReloadOnChange(r, b, initial, t.Logf)
+
+	s.Links[0].Config = "cfg-b"
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		reload()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("the reload waited for the API")
+	}
+	if _, ok := configSetOf(r.last(), "cfg-b"); !ok {
+		t.Fatalf("reloaded policy = %+v, want cfg-b", r.last())
+	}
+	close(release)
+	waitFor(t, "a stub for B_KEY in cfg-b's policy file", func() bool { return hasStub("cfg-b", "B_KEY") })
+}
+
+// A config is synced by the reload that first serves it, even when the save that
+// makes it served lands while another config's sync is running.
+func TestAConfigServedWhileASyncRunsIsSynced(t *testing.T) {
+	s := threeConfigState(t)
+	var once sync.Once
+	api := &secretsByToken{secrets: map[string]map[string]string{"dp.st.b": {"B_KEY": "b"}, "dp.st.c": {"C_KEY": "c"}}}
+	api.hold = func(token string) {
+		if token != "dp.st.b" {
+			return
+		}
+		once.Do(func() {
+			c, err := s.NewLink("cfg-c", "/work/site", "now")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			s.Links = append(s.Links, c)
+			if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}}
+	initial, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeReloader{}
+	reload := ReloadOnChange(r, b, initial, t.Logf)
+
+	s.Links[0].Config = "cfg-b"
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	reload()
+	waitFor(t, "a stub for B_KEY in cfg-b's policy file", func() bool { return hasStub("cfg-b", "B_KEY") })
+	// The watcher sees each save and reloads again until a reload changes nothing.
+	waitFor(t, "a reload that serves cfg-c and its stub for C_KEY", func() bool {
+		reload()
+		_, served := configSetOf(r.last(), "cfg-c")
+		return served && hasStub("cfg-c", "C_KEY")
+	})
 }

@@ -28,7 +28,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -168,26 +167,7 @@ takes a change to the links or to a config's policy while it runs.`,
 		// the proxy starts is not missed.
 		watcher := proxy.NewFilesWatcher(proxy.ServedFiles)
 
-		// Each config's names are listed at the same time, so a slow API delays the start
-		// by one listing, not one for each config.
-		var syncs sync.WaitGroup
-		for _, entry := range proxy.ServedConfigs(state) {
-			syncs.Add(1)
-			go func() {
-				defer syncs.Done()
-				added, removed, err := builder.SyncStubs(ctx, entry)
-				if err != nil {
-					logger.Printf("agent-proxy: unable to list the secrets of %s: %v", entry.Label(), err)
-				}
-				if len(added) > 0 {
-					logger.Printf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
-				}
-				if len(removed) > 0 {
-					logger.Printf("agent-proxy: removed stale binding stubs for %s: %s", entry.Label(), strings.Join(removed, ", "))
-				}
-			}()
-		}
-		syncs.Wait()
+		builder.SyncServedStubs(ctx, proxy.ServedConfigs(state))
 		policy, err := builder.Build()
 		var fileErrs proxy.PolicyFileErrors
 		if errors.As(err, &fileErrs) {
