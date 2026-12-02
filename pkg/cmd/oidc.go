@@ -85,7 +85,7 @@ var oidcLoginCmd = &cobra.Command{
 			utils.LogDebug(fmt.Sprintf("Unexpected type mismatch for dashboard url, expected string, got %T", response["dashboard_url"]))
 			utils.HandleError(errors.New("Unable to parse API response"))
 		}
-		
+
 		options := map[string]string{
 			models.ConfigToken.String():         token,
 			models.ConfigAPIHost.String():       localConfig.APIHost.Value,
@@ -107,8 +107,8 @@ var oidcLoginCmd = &cobra.Command{
 var oidcTokenRevokeCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Revoke the current short lived service account identity access token created via OIDC",
-	Args: cobra.NoArgs,
-	Run:  revokeIdentityToken,
+	Args:  cobra.NoArgs,
+	Run:   revokeIdentityToken,
 }
 
 func revokeIdentityToken(cmd *cobra.Command, args []string) {
@@ -119,7 +119,7 @@ func revokeIdentityToken(cmd *cobra.Command, args []string) {
 	token := localConfig.Token.Value
 
 	utils.RequireValue("token", token)
-	
+
 	if !strings.HasPrefix(token, "dp.said.") {
 		utils.PrintWarning("This command can only be used to revoke short lived service account identity tokens.")
 		utils.Print("")
