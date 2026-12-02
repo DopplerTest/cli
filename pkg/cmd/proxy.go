@@ -386,7 +386,7 @@ var newProxyServer = proxy.NewServer
 const configCheckInterval = 250 * time.Millisecond
 
 func init() {
-	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on (default listen_address in proxy.yaml)")
+	proxyStartCmd.Flags().String("address", "", "address the proxy listens on (default listen_address in proxy.yaml)")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)")
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml")
 	proxyStartCmd.Flags().String("upstream-proxy", "", "chain the proxy's own outbound connections through another HTTP proxy, such as http://127.0.0.1:3128")

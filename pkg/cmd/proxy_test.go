@@ -37,10 +37,11 @@ import (
 )
 
 // A plain proxy start accepts connections from this machine only. A wider bind has to
-// be asked for with --address or listen_address.
+// be asked for with --address or listen_address. The flag has no default of its own,
+// so its help names one default, listen_address.
 func TestProxyStartListensOnLoopbackByDefault(t *testing.T) {
-	if got := proxyStartCmd.Flags().Lookup("address").DefValue; got != "127.0.0.1:14322" {
-		t.Fatalf("--address default = %q, want 127.0.0.1:14322", got)
+	if got := proxyStartCmd.Flags().Lookup("address").DefValue; got != "" {
+		t.Fatalf("--address default = %q, want none, so listen_address is the default", got)
 	}
 	if proxy.DefaultListenAddress != "127.0.0.1:14322" {
 		t.Fatalf("proxy.yaml's default listen address = %q", proxy.DefaultListenAddress)
