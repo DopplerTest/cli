@@ -119,7 +119,15 @@ func (l proxyLogin) revoke(rec proxy.CleanupEntry, byToken bool) error {
 func (l proxyLogin) revokeUnused(rec proxy.CleanupEntry, byToken bool) error {
 	host, verifyTLS := l.options.APIHost.Value, utils.GetBool(l.options.VerifyTLS.Value, true)
 	if rec.WorkplaceSlug == l.workplace {
-		if apiErr := http.DeleteConfigServiceToken(host, verifyTLS, l.options.Token.Value, rec.Project, rec.Config, rec.TokenSlug, ""); !apiErr.IsNil() {
+		// The record has the names the config had when the record was made. The token
+		// reads the names it has now, so a rename in Doppler does not stop the revoke.
+		project, config := rec.Project, rec.Config
+		if token, err := os.ReadFile(rec.TokenFile); rec.TokenFile != "" && err == nil {
+			if info, ok := currentNames(host, verifyTLS, token, rec.ConfigID); ok {
+				project, config = info.Project, info.Name
+			}
+		}
+		if apiErr := http.DeleteConfigServiceToken(host, verifyTLS, l.options.Token.Value, project, config, rec.TokenSlug, ""); !apiErr.IsNil() {
 			return fmt.Errorf("%s: %w", apiErr.Message, apiErr.Unwrap())
 		}
 		return nil
@@ -135,6 +143,32 @@ func (l proxyLogin) revokeUnused(rec proxy.CleanupEntry, byToken bool) error {
 		return fmt.Errorf("%s: %w", apiErr.Message, apiErr.Unwrap())
 	}
 	return nil
+}
+
+// configOfToken is the config a service token reads, under the names it has in Doppler
+// now. A service token can read only its own config, so no name is sent.
+func configOfToken(host string, verifyTLS bool, token string) (models.ConfigInfo, error) {
+	info, apiErr := http.GetConfig(host, verifyTLS, token, "", "")
+	if !apiErr.IsNil() {
+		return models.ConfigInfo{}, fmt.Errorf("%s: %w", apiErr.Message, apiErr.Unwrap())
+	}
+	if info.Slug == "" {
+		return models.ConfigInfo{}, errors.New("Doppler returned no config ID")
+	}
+	return info, nil
+}
+
+// currentNames is configID as Doppler names it now, read with token, a service token
+// of that config. ok is false when the token cannot read it or reads another config.
+func currentNames(host string, verifyTLS bool, token []byte, configID string) (models.ConfigInfo, bool) {
+	if len(token) == 0 {
+		return models.ConfigInfo{}, false
+	}
+	info, err := configOfToken(host, verifyTLS, strings.TrimSpace(string(token)))
+	if err != nil || info.Slug != configID {
+		return models.ConfigInfo{}, false
+	}
+	return info, true
 }
 
 // retryCleanup revokes the cleanup records of the login's workplace, and with byToken
@@ -481,8 +515,14 @@ config from your login's workplace can be rotated.`,
 
 		host, verifyTLS := login.options.APIHost.Value, utils.GetBool(login.options.VerifyTLS.Value, true)
 		held := login.heldToken(entry.ID)
+		// The stored names are the ones the config had when it was added, and another
+		// config may have them now. The config's own token reads the names it has now.
+		project, config := entry.Project, entry.Config
+		if info, ok := currentNames(host, verifyTLS, held.token, entry.ID); ok {
+			project, config = info.Project, info.Name
+		}
 		hostname, _ := os.Hostname()
-		tokenName := fmt.Sprintf("agent-proxy %s/%s (%s)", entry.Project, entry.Config, hostname)
+		tokenName := fmt.Sprintf("agent-proxy %s/%s (%s)", project, config, hostname)
 		var token models.ConfigServiceToken
 		var minted proxy.CleanupEntry
 		var keptMinted *proxy.CleanupEntry
@@ -502,12 +542,12 @@ config from your login's workplace can be rotated.`,
 			}
 			// The token is minted under the lock, right before the save that records it,
 			// so a rotate stopped while it waits for the lock leaves no token behind.
-			created, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login.options.Token.Value, entry.Project, entry.Config, tokenName, time.Time{}, "read")
+			created, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login.options.Token.Value, project, config, tokenName, time.Time{}, "read")
 			if !apiErr.IsNil() {
 				return fmt.Errorf("unable to create a service token for the proxy. %s: %w", apiErr.Message, apiErr.Unwrap())
 			}
 			token = created
-			minted = proxy.CleanupEntry{ConfigID: entry.ID, WorkplaceSlug: login.workplace, Project: entry.Project, Config: entry.Config, TokenSlug: token.Slug}
+			minted = proxy.CleanupEntry{ConfigID: entry.ID, WorkplaceSlug: login.workplace, Project: project, Config: config, TokenSlug: token.Slug}
 			// The new token is used by nothing until it is in place, so a cleanup record
 			// keeps it first.
 			rec, err := keptForCleanup(minted, []byte(token.Token+"\n"))
@@ -520,6 +560,25 @@ config from your login's workplace can be rotated.`,
 				return err
 			}
 			keptMinted = &rec
+			// A token for another config would serve that config's secrets under this
+			// config's policy. The check runs under the lock, after the record is saved,
+			// so no retry revokes the token while it is checked and no crash leaves it
+			// untracked.
+			info, err := configOfToken(host, verifyTLS, token.Token)
+			if err != nil {
+				return fmt.Errorf("unable to check which config the new service token reads, so it is not used: %w", err)
+			}
+			if info.Slug != entry.ID {
+				// The record names the config the token reads, so its revoke and the
+				// check that the token is gone look at that config.
+				other := rec
+				other.ConfigID, other.Project, other.Config = info.Slug, info.Project, info.Name
+				state.Cleanup = append(withoutCleanup(state.Cleanup, rec.TokenSlug), other)
+				if err := proxy.SaveState(state); err == nil {
+					keptMinted = &other
+				}
+				return fmt.Errorf("the new service token reads %s/%s (%s) and not %s (%s), so it is not used", info.Project, info.Name, info.Slug, entry.Label(), entry.ID)
+			}
 			tokenPath := proxy.ConfigTokenPath(entry.ID)
 			previous, err := os.ReadFile(tokenPath)
 			if err != nil {

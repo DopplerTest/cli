@@ -466,3 +466,104 @@ func TestConfigsRemoveWithNoLinkListsNone(t *testing.T) {
 		t.Fatalf("removed_links = %#v, want an empty array", raw["removed_links"])
 	}
 }
+
+// After a rename in Doppler, remove deletes the token under the config's new names,
+// which the token itself reads, and not under the stored names.
+func TestConfigsRemoveAfterARenameRevokesTheToken(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	api.rename("web/prd", "web/production")
+	run := removeConfig(t, home, apiURL, "cfg-web-prd")
+	if run.code != 0 || strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-prd" {
+		t.Fatalf("revoked %v", api.revoked)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+}
+
+// Config web/prd is renamed and another config takes its old name. rotate reads the
+// config's names with its own token, so it mints for the renamed config, and revokes
+// the old token under the new names.
+func TestConfigsRotateAfterARenameMintsForTheSameConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{"GITHUB_TOKEN": "ghp_other"})
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 || strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	last := api.tokenRequests[len(api.tokenRequests)-1]
+	if last["name"] == nil || !strings.Contains(last["name"].(string), "web/production") {
+		t.Fatalf("minted %v", last)
+	}
+	state := readState(t, home)
+	if entry, _ := state.FindConfig("cfg-web-prd"); entry.TokenSlug != "tok-cfg-web-prd-2" || len(state.Cleanup) != 0 {
+		t.Fatalf("after rotate: %+v", state)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-prd" || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+}
+
+// When the config's own token cannot read its names, rotate mints under the stored
+// names. After a rename that is another config, so rotate checks the new token's
+// config, stops and revokes it, and leaves the config as it was.
+func TestConfigsRotateRefusesATokenForAnotherConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{"GITHUB_TOKEN": "ghp_other"})
+	if err := proxy.WriteFileAtomic(proxy.ConfigTokenPath("cfg-web-prd"), []byte("dp.st.unreadable\n")); err != nil {
+		t.Fatal(err)
+	}
+	before := readState(t, home)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code == 0 || !strings.Contains(run.stderr, "reads web/prd (cfg-other) and not web/prd (cfg-web-prd)") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-other" || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+	state := readState(t, home)
+	entry, _ := state.FindConfig("cfg-web-prd")
+	if was, _ := before.FindConfig("cfg-web-prd"); entry.TokenSlug != was.TokenSlug || len(state.Cleanup) != 0 {
+		t.Fatalf("after the refused rotate: %+v", state)
+	}
+	if token, _ := os.ReadFile(proxy.ConfigTokenPath("cfg-web-prd")); string(token) != "dp.st.unreadable\n" {
+		t.Fatalf("token file = %q", token)
+	}
+}
+
+// A refused token whose revoke fails is kept under the config it reads, so the retry
+// revokes it there.
+func TestConfigsRotateKeepsARefusedTokenUnderItsOwnConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	if err := proxy.WriteFileAtomic(proxy.ConfigTokenPath("cfg-web-prd"), []byte("dp.st.unreadable\n")); err != nil {
+		t.Fatal(err)
+	}
+	api.setFailRevoke(true)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code == 0 || !strings.Contains(run.stderr, "It is kept to try again") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	if len(state.Cleanup) != 1 || state.Cleanup[0].ConfigID != "cfg-other" || state.Cleanup[0].Config != "prd" || state.Cleanup[0].TokenSlug != "tok-cfg-other" {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+
+	api.setFailRevoke(false)
+	api.add("api", "stg", "cfg-api-stg", map[string]string{})
+	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if !slices.Contains(api.revoked, "tok-cfg-other") || len(readState(t, home).Cleanup) != 0 || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+}

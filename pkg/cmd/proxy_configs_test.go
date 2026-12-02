@@ -108,6 +108,14 @@ func (f *fakeDoppler) add(project, config, id string, secrets map[string]string)
 	return c
 }
 
+// rename gives a config new names, as a rename in Doppler does. Its ID and tokens stay.
+func (f *fakeDoppler) rename(from, to string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.configs[to] = f.configs[from]
+	delete(f.configs, from)
+}
+
 // setFailRevoke makes every token deletion fail, or stops that. Tests change it while
 // the server runs, so it takes the lock that ServeHTTP reads it under.
 func (f *fakeDoppler) setFailRevoke(fail bool) {
@@ -144,6 +152,18 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"workplace": map[string]any{"name": "Acme", "slug": "wp-1"}, "type": "personal"})
 	case "/v3/configs/config":
+		// A service token reads its own config, with no name sent, and one that is
+		// revoked gets a 401.
+		if strings.HasPrefix(auth, "dp.st.") {
+			key, c, _, ok := f.serviceToken(auth)
+			if !ok {
+				writeAPIError(w, http.StatusUnauthorized, "Invalid Service token")
+				return
+			}
+			project, config, _ := strings.Cut(key, "/")
+			writeJSON(w, map[string]any{"config": map[string]any{"name": config, "project": project, "slug": c.id}})
+			return
+		}
 		c, ok := f.configs[q.Get("project")+"/"+q.Get("config")]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -158,6 +178,12 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		key := q.Get("project") + "/" + q.Get("config")
 		c := f.configs[key]
 		token := "dp.st." + q.Get("config") + ".svc" + string(rune('a'+len(c.tokens)))
+		for _, other := range f.configs {
+			if slices.Contains(other.tokens, token) {
+				// A config that took a renamed config's name gets tokens of its own.
+				token += "." + c.id
+			}
+		}
 		c.tokens = append(c.tokens, token)
 		slug := "tok-" + c.id
 		if len(c.tokens) > 1 {
@@ -175,6 +201,14 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.failRevoke {
 			w.WriteHeader(http.StatusInternalServerError)
 			writeJSON(w, map[string]any{"messages": []string{"try again"}, "success": false})
+			return
+		}
+		// A token this API minted is deleted under the names its config has now.
+		slug := fmt.Sprint(body["slug"])
+		c, ok := f.configs[q.Get("project")+"/"+q.Get("config")]
+		if slices.Contains(f.minted, slug) && (!ok || (slug != "tok-"+c.id && !strings.HasPrefix(slug, "tok-"+c.id+"-"))) {
+			w.WriteHeader(http.StatusNotFound)
+			writeJSON(w, map[string]any{"messages": []string{"Could not find requested service token"}, "success": false})
 			return
 		}
 		f.revoked = append(f.revoked, fmt.Sprint(body["slug"]))
