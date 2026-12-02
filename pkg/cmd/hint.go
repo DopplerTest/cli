@@ -61,8 +61,9 @@ func sameFile(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
-// shellLiteral matches a word that a POSIX shell reads as it is.
-var shellLiteral = regexp.MustCompile(`^[A-Za-z0-9@%+=:,./_-]+$`)
+// shellLiteral matches a word that a POSIX shell reads as it is. A word that starts
+// with = is left out, since zsh reads =name as the path of the command name.
+var shellLiteral = regexp.MustCompile(`^[A-Za-z0-9@%+:,./_-][A-Za-z0-9@%+=:,./_-]*$`)
 
 // shellWord returns s as one word for a POSIX shell: as it is when the shell reads it
 // that way, and in single quotes otherwise.

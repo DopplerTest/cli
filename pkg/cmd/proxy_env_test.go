@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,7 +97,7 @@ func TestProxyEnvPrintsTheLinksAddressAndPlaceholders(t *testing.T) {
 	}
 
 	envFormat := runCLI(t, home, "proxy", "env")
-	if envFormat.code != 0 || !strings.Contains(envFormat.stdout, `GITHUB_TOKEN="`+env["GITHUB_TOKEN"]+`"`) {
+	if envFormat.code != 0 || !strings.Contains(envFormat.stdout, "\nexport GITHUB_TOKEN="+env["GITHUB_TOKEN"]+"\n") {
 		t.Errorf("env format exited %d: %s", envFormat.code, envFormat.stdout)
 	}
 	docker := runCLI(t, home, "proxy", "env", "--format", "docker")
@@ -251,7 +252,8 @@ func TestProxyEnvAddsTheDirectorysSetupConfig(t *testing.T) {
 
 // A project and config from the environment can change from one command to the next,
 // so they make no link: the global link is used when it has that config, and
-// otherwise proxy env says how to link the directory.
+// otherwise proxy env says how to link the directory. A config not added is not
+// added for them, so no service token is made for a command that refuses.
 func TestProxyEnvMakesNoLinkForAnEnvironmentSetup(t *testing.T) {
 	api, server := newFakeDoppler(t)
 	api.add("web", "dev", "cfg-web-dev", map[string]string{})
@@ -262,16 +264,64 @@ func TestProxyEnvMakesNoLinkForAnEnvironmentSetup(t *testing.T) {
 	}
 	dir := linkedDir(t, "site")
 	run := runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
-	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") {
+	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") ||
+		!strings.Contains(run.stderr, "proxy configs add -p web -c prd, then ") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") {
 		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != 1 {
+		t.Fatalf("%d service tokens were made, want only the one of web/dev", len(api.tokenRequests))
 	}
 	run = runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=dev"}, "proxy", "env")
 	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "Linked") {
 		t.Fatalf("proxy env with the global link's config exited %d: %s", run.code, run.stderr)
 	}
 	state := readState(t, home)
-	if _, ok := state.FindConfig("cfg-web-prd"); !ok || len(state.Links) != 1 {
-		t.Fatalf("configs = %+v, links = %+v, want web/prd added and only the global link", state.Configs, state.Links)
+	if _, ok := state.FindConfig("cfg-web-prd"); ok || len(state.Links) != 1 {
+		t.Fatalf("configs = %+v, links = %+v, want only web/dev and the global link", state.Configs, state.Links)
+	}
+
+	// Once added, the config is refused with the link step alone.
+	if run := addConfig(t, home, server.URL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "Run: ") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") || strings.Contains(run.stderr, "configs add") {
+		t.Fatalf("proxy env for an added config exited %d: %s", run.code, run.stderr)
+	}
+}
+
+// With no config added, the one step is to add it, which also makes the global link.
+func TestProxyEnvForAnEnvironmentSetupWithNoConfigAdded(t *testing.T) {
+	home := t.TempDir()
+	run := runCLIIn(t, home, linkedDir(t, "site"), []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") || !strings.HasSuffix(strings.TrimSpace(run.stderr), "proxy configs add -p web -c prd") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+}
+
+// A config renamed in Doppler since it was added is found by its ID when the
+// environment names it by its new name, with a read and no add.
+func TestProxyEnvFindsAConfigRenamedInDopplerFromTheEnvironment(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	api.add("web", "development", "cfg-web-dev", map[string]string{})
+	dir := linkedDir(t, "site")
+	renamed := []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=development"}
+	run := runCLIIn(t, home, dir, renamed, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("proxy env exited %d, want the global link: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != 1 || len(readState(t, home).Configs) != 1 {
+		t.Fatalf("%d service tokens were made, configs = %+v", len(api.tokenRequests), readState(t, home).Configs)
+	}
+	// With no login to read it, it is refused.
+	run = runCLIIn(t, home, dir, renamed, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "web/development comes from the environment") {
+		t.Fatalf("proxy env with no login exited %d: %s", run.code, run.stderr)
 	}
 }
 
@@ -486,5 +536,104 @@ corp-root
 	data, _ := os.ReadFile(proxy.ContainerBundlePath(link.ID))
 	if !strings.Contains(string(data), "corp-root") {
 		t.Fatal("the bundle left out the user's NODE_EXTRA_CA_CERTS roots")
+	}
+}
+
+// shellSpecialValue holds each character a shell reads specially inside double quotes,
+// a single quote and a line break.
+const shellSpecialValue = "a $(echo ran) `echo ran` $HOME 'single' \"double\"\nsecond line \\ end"
+
+// runningProxyPassingByValue is runningProxy with MODEL_KEY, which holds
+// shellSpecialValue, and LEADING_EQUALS, which zsh would expand unquoted, passed by
+// value.
+func runningProxyPassingByValue(t *testing.T) (home string) {
+	t.Helper()
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev", "MODEL_KEY": shellSpecialValue, "LEADING_EQUALS": "=ls"})
+	home = t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "proxy", "policy", "set", "web/dev", "pass_by_value", "MODEL_KEY,LEADING_EQUALS"); run.code != 0 {
+		t.Fatalf("policy set exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the passed value in the link's env file", func() bool {
+		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		return strings.Contains(string(env), "MODEL_KEY=") && strings.Contains(string(env), "LEADING_EQUALS=")
+	})
+	return home
+}
+
+// The env format is read with eval or source, so each variable must reach a child
+// process, and no value may run as a command or expand.
+func TestProxyEnvFormatEvalsToExportedLiteralValues(t *testing.T) {
+	home := runningProxyPassingByValue(t)
+	want := proxyEnvJSON(t, home)
+	if want["MODEL_KEY"] != shellSpecialValue {
+		t.Fatalf("MODEL_KEY = %q, want the value passed by value", want["MODEL_KEY"])
+	}
+	printed := runCLI(t, home, "proxy", "env")
+	if printed.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", printed.code, printed.stderr)
+	}
+	shells := []string{"sh"}
+	for _, shell := range []string{"bash", "zsh"} {
+		if _, err := exec.LookPath(shell); err == nil {
+			shells = append(shells, shell)
+		}
+	}
+	for _, shell := range shells {
+		for name, value := range want {
+			child := exec.Command(shell, "-c", `eval "$1"; sh -c 'printenv "$0"' "$2"`, "sh", printed.stdout, name)
+			child.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=/nowhere"}
+			got, err := child.Output()
+			if err != nil || string(got) != value+"\n" {
+				t.Errorf("a child of %s after eval sees %s = %q (%v), want %q", shell, name, got, err, value)
+			}
+		}
+	}
+}
+
+// A variable the run leaves out, such as the user's own DOPPLER_TOKEN when the link
+// has no placeholder for it, is unset by the env format, so eval does not leave it.
+func TestProxyEnvFormatUnsetsTheTokenTheRunLeavesOut(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	readState(t, home)
+	// With no token file the config's links get no DOPPLER_TOKEN placeholder.
+	if err := os.Remove(proxy.ConfigTokenPath("cfg-web-dev")); err != nil {
+		t.Fatal(err)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the link's env file", func() bool {
+		_, err := os.Stat(proxy.LinkEnvPath(link.ID))
+		return err == nil
+	})
+	login := "DOPPLER_TOKEN=dp.ct.users-login"
+	printed := runCLIIn(t, home, home, []string{login}, "proxy", "env")
+	if printed.code != 0 || !strings.Contains(printed.stdout, "unset DOPPLER_TOKEN\n") {
+		t.Fatalf("proxy env exited %d, printed %q: %s", printed.code, printed.stdout, printed.stderr)
+	}
+	child := exec.Command("sh", "-c", `eval "$1"; sh -c 'printenv DOPPLER_TOKEN'`, "sh", printed.stdout)
+	child.Env = []string{"PATH=" + os.Getenv("PATH"), login}
+	if got, err := child.Output(); err == nil || len(got) != 0 {
+		t.Fatalf("a child of a shell that ran eval sees DOPPLER_TOKEN = %q, want it unset", got)
+	}
+}
+
+// docker --env-file reads one variable per line, so a value with a line break cannot
+// be written for it.
+func TestProxyEnvDockerFormatRefusesALineBreak(t *testing.T) {
+	home := runningProxyPassingByValue(t)
+	run := runCLI(t, home, "proxy", "env", "--format", "docker")
+	if run.code != 1 || run.stdout != "" || !strings.Contains(run.stderr, "MODEL_KEY") || !strings.Contains(run.stderr, "--format env or json") {
+		t.Fatalf("proxy env --format docker exited %d, printed %q: %s", run.code, run.stdout, run.stderr)
 	}
 }
