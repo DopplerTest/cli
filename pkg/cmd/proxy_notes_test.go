@@ -45,6 +45,30 @@ func TestProxyNotesNameTheServedConfigsBindings(t *testing.T) {
 	}
 }
 
+// The notes follow protocol_upgrades in proxy.yaml, so an agent is told an upgraded
+// connection is refused only while it is.
+func TestProxyNotesFollowTheUpgradesSetting(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "proxy", "notes"); run.code != 0 || !strings.Contains(run.stdout, "upgraded connection is refused") {
+		t.Fatalf("notes exited %d: %s", run.code, run.stdout)
+	}
+	t.Setenv("HOME", home)
+	state := readState(t, home)
+	state.ProtocolUpgrades = "tunnel"
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLI(t, home, "proxy", "notes")
+	if run.code != 0 || !strings.Contains(run.stdout, "upgraded connection is allowed") || strings.Contains(run.stdout, "upgraded connection is refused") {
+		t.Fatalf("with protocol_upgrades tunnel, notes exited %d: %s", run.code, run.stdout)
+	}
+}
+
 func TestProxyNotesWithNoConfigAdded(t *testing.T) {
 	run := runCLI(t, t.TempDir(), "proxy", "notes")
 	if run.code != 0 || !strings.Contains(run.stdout, "No secret has an allowed destination yet") {

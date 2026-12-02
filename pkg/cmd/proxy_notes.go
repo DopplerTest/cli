@@ -36,7 +36,8 @@ instructions. Nothing is added to an agent's command for you.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		policy := &proxy.ProxyConfig{}
-		if _, link, entry := findProxyLink(cmd); link != nil {
+		state, link, entry := findProxyLink(cmd)
+		if link != nil {
 			loaded, _, err := proxy.LoadPolicyFile(proxy.ConfigPolicyPath(entry.ID))
 			if err != nil {
 				utils.LogWarning(fmt.Sprintf("The policy file of %s does not load, so these notes list no binding: %v", entry.Label(), err))
@@ -44,7 +45,7 @@ instructions. Nothing is added to an agent's command for you.`,
 				policy = loaded
 			}
 		}
-		fmt.Print(proxy.RenderAgentNotes(policy))
+		fmt.Print(proxy.RenderAgentNotes(policy, state != nil && state.ProtocolUpgrades == "tunnel"))
 	},
 }
 

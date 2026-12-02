@@ -27,7 +27,7 @@ func notesFixture() *ProxyConfig {
 // notesText renders the notes as one line, so where the prose wraps does not decide
 // what a test finds in it.
 func notesText(cfg *ProxyConfig) string {
-	return strings.Join(strings.Fields(RenderAgentNotes(cfg)), " ")
+	return strings.Join(strings.Fields(RenderAgentNotes(cfg, false)), " ")
 }
 
 func TestAgentNotesSayWhatTheAgentNeeds(t *testing.T) {
@@ -53,7 +53,7 @@ func TestAgentNotesSayWhatTheAgentNeeds(t *testing.T) {
 		"either AWS key",                                           // a one-off call works with either half
 		"Never compute an AWS signature yourself",                  // the placeholders cannot sign anyway
 		"client secret's placeholder",                              // an OAuth client's token is supplied
-		"WebSocket",                                                // refused unless the user allowed it
+		"WebSocket",                                                // an upgraded connection is refused
 		"HTTPS remotes",                                            // a placeholder does not work with git over SSH
 		"git -c credential.helper= -c credential.helper='!f()",     // git over HTTPS with the token, for one command
 		"whichever variable holds the token",                       // the example names one variable only
@@ -117,6 +117,51 @@ func TestAgentNotesKeepPlaceholdersOutOfTheUsersFiles(t *testing.T) {
 	for _, banned := range []string{"setup-git", "in a tool's config file", "in its login command", "--global"} {
 		if strings.Contains(n, banned) {
 			t.Errorf("notes must not mention %q", banned)
+		}
+	}
+}
+
+// sentencesAbout returns the sentences of the notes that hold word, and the one after
+// each, which is where a sentence's instruction can continue.
+func sentencesAbout(notes, word string) string {
+	sentences := strings.SplitAfter(notes, ". ")
+	var out []string
+	for i, s := range sentences {
+		if strings.Contains(s, word) {
+			out = append(out, s)
+			if i+1 < len(sentences) {
+				out = append(out, sentences[i+1])
+			}
+		}
+	}
+	return strings.Join(out, "")
+}
+
+// Upgraded connections are allowed or refused for the whole proxy, by protocol_upgrades
+// in proxy.yaml, and no command or screen changes that. The notes say what the setting
+// does, and never send the user looking for an approval that does not exist.
+func TestAgentNotesSayWhatHappensToAnUpgrade(t *testing.T) {
+	for _, c := range []struct {
+		allow      bool
+		want, gone []string
+	}{
+		{false, []string{"is refused", "Say which service needs it"}, []string{"is allowed"}},
+		{true, []string{"is allowed", "works in the request that opens it", "is not replaced"}, []string{"refused"}},
+	} {
+		n := strings.Join(strings.Fields(RenderAgentNotes(notesFixture(), c.allow)), " ")
+		about := sentencesAbout(n, "upgraded connection")
+		if about == "" || strings.Contains(n, "{{") {
+			t.Fatalf("allow %v: the notes say nothing of an upgraded connection\n%s", c.allow, n)
+		}
+		for _, want := range c.want {
+			if !strings.Contains(about, want) {
+				t.Errorf("allow %v: %q should say %q", c.allow, about, want)
+			}
+		}
+		for _, gone := range append(c.gone, "approve", "allowed it", "for this agent", "tunnel", "inspect") {
+			if strings.Contains(about, gone) {
+				t.Errorf("allow %v: %q should not say %q", c.allow, about, gone)
+			}
 		}
 	}
 }
