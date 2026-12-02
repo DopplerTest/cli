@@ -596,6 +596,38 @@ func TestProxyEnvFormatEvalsToExportedLiteralValues(t *testing.T) {
 	}
 }
 
+// A variable the run leaves out, such as the user's own DOPPLER_TOKEN when the link
+// has no placeholder for it, is unset by the env format, so eval does not leave it.
+func TestProxyEnvFormatUnsetsTheTokenTheRunLeavesOut(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	readState(t, home)
+	// With no token file the config's links get no DOPPLER_TOKEN placeholder.
+	if err := os.Remove(proxy.ConfigTokenPath("cfg-web-dev")); err != nil {
+		t.Fatal(err)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the link's env file", func() bool {
+		_, err := os.Stat(proxy.LinkEnvPath(link.ID))
+		return err == nil
+	})
+	login := "DOPPLER_TOKEN=dp.ct.users-login"
+	printed := runCLIIn(t, home, home, []string{login}, "proxy", "env")
+	if printed.code != 0 || !strings.Contains(printed.stdout, "unset DOPPLER_TOKEN\n") {
+		t.Fatalf("proxy env exited %d, printed %q: %s", printed.code, printed.stdout, printed.stderr)
+	}
+	child := exec.Command("sh", "-c", `eval "$1"; sh -c 'printenv DOPPLER_TOKEN'`, "sh", printed.stdout)
+	child.Env = []string{"PATH=" + os.Getenv("PATH"), login}
+	if got, err := child.Output(); err == nil || len(got) != 0 {
+		t.Fatalf("a child of a shell that ran eval sees DOPPLER_TOKEN = %q, want it unset", got)
+	}
+}
+
 // docker --env-file reads one variable per line, so a value with a line break cannot
 // be written for it.
 func TestProxyEnvDockerFormatRefusesALineBreak(t *testing.T) {

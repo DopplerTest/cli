@@ -58,13 +58,25 @@ directory: the config its doppler setup scope names, or the global link.`,
 			utils.HandleError(fmt.Errorf("--format must be one of %s", strings.Join(proxyEnvFormats, ", ")))
 		}
 		run := prepareProxyRun(cmd)
+		current := os.Environ()
 		changed := map[string]string{}
-		for _, entry := range run.environ(os.Environ()) {
-			if !slices.Contains(os.Environ(), entry) {
-				name, value, _ := strings.Cut(entry, "=")
+		kept := map[string]bool{}
+		for _, entry := range run.environ(current) {
+			name, value, _ := strings.Cut(entry, "=")
+			kept[name] = true
+			if !slices.Contains(current, entry) {
 				changed[name] = value
 			}
 		}
+		// The variables the run leaves out, such as the user's own DOPPLER_TOKEN when the
+		// link has no placeholder for it.
+		var removed []string
+		for _, entry := range current {
+			if name, _, _ := strings.Cut(entry, "="); !kept[name] {
+				removed = append(removed, name)
+			}
+		}
+		slices.Sort(removed)
 		switch format {
 		case "json":
 			out, err := json.MarshalIndent(changed, "", "  ")
@@ -81,7 +93,11 @@ directory: the config its doppler setup scope names, or the global link.`,
 			}
 			fmt.Println(strings.Join(utils.MapToEnvFormat(changed, false), "\n"))
 		default:
-			fmt.Println(strings.Join(shellExports(changed), "\n"))
+			var lines []string
+			for _, name := range removed {
+				lines = append(lines, "unset "+shellWord(name))
+			}
+			fmt.Println(strings.Join(append(lines, shellExports(changed)...), "\n"))
 		}
 	},
 }
