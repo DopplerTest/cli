@@ -19,9 +19,13 @@ package cmd
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/DopplerHQ/cli/pkg/http"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 )
 
@@ -93,7 +97,8 @@ func TestConfigsRemoveOfTheServedConfigNeedsUseFirst(t *testing.T) {
 
 func TestConfigsRemoveKeepsATokenItCouldNotRevokeAndRetriesIt(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
-	api.failRevoke = true
+	problems := auditTokens(api)
+	api.setFailRevoke(true)
 	run := removeConfig(t, home, apiURL, "web/prd")
 	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
 		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
@@ -106,7 +111,7 @@ func TestConfigsRemoveKeepsATokenItCouldNotRevokeAndRetriesIt(t *testing.T) {
 		t.Fatalf("the token kept for the revoke: %q, %v", token, err)
 	}
 
-	api.failRevoke = false
+	api.setFailRevoke(false)
 	api.add("api", "stg", "cfg-api-stg", map[string]string{})
 	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
 		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
@@ -119,6 +124,28 @@ func TestConfigsRemoveKeepsATokenItCouldNotRevokeAndRetriesIt(t *testing.T) {
 	}
 	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-prd")); !os.IsNotExist(err) {
 		t.Fatalf("the kept token is still on disk: %v", err)
+	}
+	if *problems != nil {
+		t.Fatalf("a token was left untracked: %v", *problems)
+	}
+}
+
+// remove saves the config's removal with a cleanup record of its token before it
+// revokes the token, so the revoke never runs while the state still serves the token.
+func TestConfigsRemoveKeepsTheTokenBeforeItRevokesIt(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-prd" || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the revoke = %+v", state.Cleanup)
+	}
+	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-prd")); !os.IsNotExist(err) {
+		t.Fatalf("the revoked token is still kept: %v", err)
 	}
 }
 
@@ -173,6 +200,7 @@ func TestConfigsRemoveOfAnotherWorkplacesConfig(t *testing.T) {
 
 func TestConfigsRotateReplacesTheTokenAndRevokesTheOld(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
 	before, _ := os.ReadFile(proxy.ConfigTokenPath("cfg-web-dev"))
 	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL, "--json")
 	if run.code != 0 {
@@ -183,7 +211,7 @@ func TestConfigsRotateReplacesTheTokenAndRevokesTheOld(t *testing.T) {
 		t.Fatalf("token file before %q, after %q", before, after)
 	}
 	var printed map[string]any
-	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" {
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" || printed["token_revoked"] != true {
 		t.Fatalf("configs rotate printed %q: %v", run.stdout, err)
 	}
 	if strings.Contains(run.stdout, string(after)) || strings.Contains(run.stdout, "dp.st.") {
@@ -192,8 +220,15 @@ func TestConfigsRotateReplacesTheTokenAndRevokesTheOld(t *testing.T) {
 	if strings.Join(api.revoked, ",") != "tok-cfg-web-dev" {
 		t.Fatalf("revoked %v, want the old token", api.revoked)
 	}
-	if entry, _ := readState(t, home).FindConfig("cfg-web-dev"); entry.TokenSlug != "tok-cfg-web-dev-2" {
-		t.Fatalf("state token slug = %q", entry.TokenSlug)
+	state := readState(t, home)
+	if entry, _ := state.FindConfig("cfg-web-dev"); entry.TokenSlug != "tok-cfg-web-dev-2" || len(state.Cleanup) != 0 {
+		t.Fatalf("state token slug = %q, cleanup %+v", entry.TokenSlug, state.Cleanup)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(proxyRoot(home), "cleanup")); len(entries) != 0 {
+		t.Fatalf("token files kept after the rotate: %v", entries)
+	}
+	if *problems != nil {
+		t.Fatalf("a token was left untracked: %v", *problems)
 	}
 }
 
@@ -217,15 +252,165 @@ func TestConfigsRotateRefusesAnotherWorkplacesConfig(t *testing.T) {
 
 func TestConfigsRotateKeepsAnOldTokenItCouldNotRevoke(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
-	api.failRevoke = true
-	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	problems := auditTokens(api)
+	api.setFailRevoke(true)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL, "--json")
 	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
 		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	var printed map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" || printed["token_revoked"] != false {
+		t.Fatalf("configs rotate printed %q: %v", run.stdout, err)
 	}
 	state := readState(t, home)
 	entry, _ := state.FindConfig("cfg-web-dev")
 	if entry.TokenSlug != "tok-cfg-web-dev-2" || len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-dev" {
 		t.Fatalf("after rotate: token %q, cleanup %+v", entry.TokenSlug, state.Cleanup)
+	}
+	if token, err := os.ReadFile(state.Cleanup[0].TokenFile); err != nil || !strings.HasPrefix(string(token), "dp.st.dev.") {
+		t.Fatalf("the old token kept for the revoke: %q, %v", token, err)
+	}
+
+	api.setFailRevoke(false)
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-dev,tok-cfg-web-prd" {
+		t.Fatalf("revoked %v, want the old token retried first", api.revoked)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the retry = %+v", state.Cleanup)
+	}
+	if *problems != nil {
+		t.Fatalf("a token was left untracked: %v", *problems)
+	}
+}
+
+// A rotate that stops after it writes the new token file and before it saves proxy.yaml
+// leaves the config's file with the new token, proxy.yaml with the old token's slug, and
+// a cleanup record of the new token. The retry leaves the token the file holds alone,
+// and the next rotate of the config revokes both earlier tokens.
+func TestConfigsRotateStoppedBeforeItsSaveKeepsTheConfigReading(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	newer, slug := mintFor(t, apiURL, "web", "dev")
+	state := readState(t, home)
+	rec := proxy.CleanupEntry{ConfigID: "cfg-web-dev", WorkplaceSlug: "wp-1", Project: "web", Config: "dev", TokenSlug: slug, TokenFile: proxy.CleanupTokenPath(slug)}
+	for _, path := range []string{rec.TokenFile, proxy.ConfigTokenPath("cfg-web-dev")} {
+		if err := proxy.WriteFileAtomic(path, []byte(newer+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.Cleanup = append(state.Cleanup, rec)
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	problems := auditTokens(api)
+
+	if run := runCLI(t, home, "proxy", "configs", "names", "web/dev", "--api-host", apiURL); run.code != 0 {
+		t.Fatalf("configs names exited %d: %s", run.code, run.stderr)
+	}
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if slices.Contains(api.revoked, slug) {
+		t.Fatalf("the retry revoked the token the config's file holds: %v", api.revoked)
+	}
+
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 || strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if run := runCLI(t, home, "proxy", "configs", "names", "web/dev", "--api-host", apiURL); run.code != 0 {
+		t.Fatalf("configs names after the rotate exited %d: %s", run.code, run.stderr)
+	}
+	if run := addConfig(t, home, apiURL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if !slices.Contains(api.revoked, "tok-cfg-web-dev") || !slices.Contains(api.revoked, slug) {
+		t.Fatalf("revoked %v, want both earlier tokens of web/dev", api.revoked)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 || *problems != nil {
+		t.Fatalf("cleanup %+v with %v", state.Cleanup, *problems)
+	}
+}
+
+// mintFor creates a service token for project/config through the fake API, as a
+// command that stopped part way would have.
+func mintFor(t *testing.T, apiURL, project, config string) (token, slug string) {
+	t.Helper()
+	created, apiErr := http.CreateConfigServiceToken(apiURL, true, "dp.ct.login", project, config, "agent-proxy "+project+"/"+config+" (host)", time.Time{}, "read")
+	if !apiErr.IsNil() {
+		t.Fatal(apiErr.Unwrap())
+	}
+	return created.Token, created.Slug
+}
+
+// A record of a config that is still added, whose token copy cannot be read, may be the
+// token the config reads with, so the retry keeps it and does not revoke it.
+func TestConfigsRetryKeepsARecordItCannotCheck(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	_, slug := mintFor(t, apiURL, "web", "dev")
+	state := readState(t, home)
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-web-dev", WorkplaceSlug: "wp-1", Project: "web", Config: "dev", TokenSlug: slug, TokenFile: proxy.CleanupTokenPath(slug)}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if slices.Contains(api.revoked, slug) {
+		t.Fatalf("revoked %v, which may be in use", api.revoked)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != slug {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+}
+
+// After an interrupted rotate, the config's file holds a newer token than the one
+// proxy.yaml names. remove keeps each token under its own slug, so --revoke-by-token
+// never revokes one token and drops the record of the other.
+func TestConfigsRemoveAfterAnInterruptedRotateKeepsEachToken(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	state := readState(t, home)
+	prd, _ := state.FindConfig("cfg-web-prd")
+	prd.WorkplaceSlug, prd.WorkplaceName = "wp-2", "Other"
+	newer, slug := mintFor(t, apiURL, "web", "prd")
+	rec := proxy.CleanupEntry{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-2", Project: "web", Config: "prd", TokenSlug: slug, TokenFile: proxy.CleanupTokenPath(slug)}
+	for _, path := range []string{rec.TokenFile, proxy.ConfigTokenPath("cfg-web-prd")} {
+		if err := proxy.WriteFileAtomic(path, []byte(newer+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.Cleanup = append(state.Cleanup, rec)
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+
+	if run := removeConfig(t, home, apiURL, "web/prd", "--revoke-by-token"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revokedByToken, ",") != newer {
+		t.Fatalf("revoked by token %v, want only the newer token", api.revokedByToken)
+	}
+	state = readState(t, home)
+	if len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-prd" || state.Cleanup[0].TokenFile != "" {
+		t.Fatalf("cleanup = %+v, want the record of the token proxy.yaml named, with no copy", state.Cleanup)
+	}
+}
+
+// A token copy that no record keeps, as a command that stopped before it saved or
+// dropped the record leaves, is removed by the next retry.
+func TestConfigsRetryRemovesATokenCopyNoRecordKeeps(t *testing.T) {
+	_, apiURL, home := twoAddedConfigs(t)
+	stray := proxy.CleanupTokenPath("tok-stray")
+	if err := proxy.WriteFileAtomic(stray, []byte("dp.st.stray\n")); err != nil {
+		t.Fatal(err)
+	}
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Fatalf("the stray token copy is still there: %v", err)
 	}
 }
 
@@ -283,5 +468,184 @@ func TestConfigsRemoveWithNoLinkListsNone(t *testing.T) {
 	}
 	if links, ok := raw["removed_links"].([]any); !ok || len(links) != 0 {
 		t.Fatalf("removed_links = %#v, want an empty array", raw["removed_links"])
+	}
+}
+
+// After a rename in Doppler, remove deletes the token under the config's new names,
+// which the token itself reads, and not under the stored names.
+func TestConfigsRemoveAfterARenameRevokesTheToken(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	api.rename("web/prd", "web/production")
+	run := removeConfig(t, home, apiURL, "cfg-web-prd")
+	if run.code != 0 || strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-prd" {
+		t.Fatalf("revoked %v", api.revoked)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+}
+
+// Config web/prd is renamed and another config takes its old name. rotate reads the
+// config's names with its own token, so it mints for the renamed config, and revokes
+// the old token under the new names.
+func TestConfigsRotateAfterARenameMintsForTheSameConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{"GITHUB_TOKEN": "ghp_other"})
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 || strings.Contains(run.stderr, "could not be revoked") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	last := api.tokenRequests[len(api.tokenRequests)-1]
+	if last["name"] == nil || !strings.Contains(last["name"].(string), "web/production") {
+		t.Fatalf("minted %v", last)
+	}
+	state := readState(t, home)
+	if entry, _ := state.FindConfig("cfg-web-prd"); entry.TokenSlug != "tok-cfg-web-prd-2" || len(state.Cleanup) != 0 {
+		t.Fatalf("after rotate: %+v", state)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-web-prd" || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+}
+
+// When the config's own token cannot read its names, rotate mints under the stored
+// names. After a rename that is another config, so rotate checks the new token's
+// config, stops and revokes it, and leaves the config as it was.
+func TestConfigsRotateRefusesATokenForAnotherConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{"GITHUB_TOKEN": "ghp_other"})
+	if err := proxy.WriteFileAtomic(proxy.ConfigTokenPath("cfg-web-prd"), []byte("dp.st.unreadable\n")); err != nil {
+		t.Fatal(err)
+	}
+	before := readState(t, home)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code == 0 || !strings.Contains(run.stderr, "reads web/prd (cfg-other) and not web/prd (cfg-web-prd)") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Join(api.revoked, ",") != "tok-cfg-other" || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+	state := readState(t, home)
+	entry, _ := state.FindConfig("cfg-web-prd")
+	if was, _ := before.FindConfig("cfg-web-prd"); entry.TokenSlug != was.TokenSlug || len(state.Cleanup) != 0 {
+		t.Fatalf("after the refused rotate: %+v", state)
+	}
+	if token, _ := os.ReadFile(proxy.ConfigTokenPath("cfg-web-prd")); string(token) != "dp.st.unreadable\n" {
+		t.Fatalf("token file = %q", token)
+	}
+}
+
+// A refused token whose revoke fails is kept under the config it reads, so the retry
+// revokes it there.
+func TestConfigsRotateKeepsARefusedTokenUnderItsOwnConfig(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	problems := auditTokens(api)
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	if err := proxy.WriteFileAtomic(proxy.ConfigTokenPath("cfg-web-prd"), []byte("dp.st.unreadable\n")); err != nil {
+		t.Fatal(err)
+	}
+	api.setFailRevoke(true)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "cfg-web-prd", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code == 0 || !strings.Contains(run.stderr, "It is kept to try again") {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	if len(state.Cleanup) != 1 || state.Cleanup[0].ConfigID != "cfg-other" || state.Cleanup[0].Config != "prd" || state.Cleanup[0].TokenSlug != "tok-cfg-other" {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+
+	api.setFailRevoke(false)
+	api.add("api", "stg", "cfg-api-stg", map[string]string{})
+	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if !slices.Contains(api.revoked, "tok-cfg-other") || len(readState(t, home).Cleanup) != 0 || *problems != nil {
+		t.Fatalf("revoked %v with %v", api.revoked, *problems)
+	}
+}
+
+// A record whose token is already revoked, as when the save that drops a record fails
+// after its revoke, is dropped at the next retry. The same answer under names that now
+// belong to another config does not drop it, since its token may still be live.
+func TestConfigsRetryDropsTheRecordOfATokenThatIsGone(t *testing.T) {
+	_, apiURL, home := twoAddedConfigs(t)
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: "tok-cfg-web-prd"}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the retry = %+v", state.Cleanup)
+	}
+}
+
+func TestConfigsRetryKeepsARecordWhoseNamesAreAnotherConfigs(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	// web/prd's token is live and kept only by a record with no token file, so its
+	// names cannot be read again after the rename.
+	state := readState(t, home)
+	state.Configs = slices.DeleteFunc(state.Configs, func(c proxy.ConfigEntry) bool { return c.ID == "cfg-web-prd" })
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: "tok-cfg-web-prd"}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if slices.Contains(api.revoked, "tok-cfg-web-prd") {
+		t.Fatal("the token was revoked under another config's names")
+	}
+	if state := readState(t, home); len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-prd" {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+}
+
+// A record keeps a copy of its token. Once Doppler no longer accepts that token the
+// record is dropped, even when its stored names now lead to another config, where a
+// slug delete can never succeed.
+func TestConfigsRetryDropsARecordWhoseTokenIsRefused(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	token, slug := mintFor(t, apiURL, "web", "prd")
+	if apiErr := http.DeleteConfigServiceToken(apiURL, true, "dp.ct.login", "web", "prd", slug, ""); !apiErr.IsNil() {
+		t.Fatal(apiErr.Unwrap())
+	}
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	state := readState(t, home)
+	rec := proxy.CleanupEntry{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: slug, TokenFile: proxy.CleanupTokenPath(slug)}
+	if err := proxy.WriteFileAtomic(rec.TokenFile, []byte(token+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	state.Cleanup = append(state.Cleanup, rec)
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	api.add("api", "stg", "cfg-api-stg", map[string]string{})
+	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the retry = %+v", state.Cleanup)
+	}
+	if _, err := os.Stat(rec.TokenFile); !os.IsNotExist(err) {
+		t.Fatalf("the token copy is still there: %v", err)
 	}
 }

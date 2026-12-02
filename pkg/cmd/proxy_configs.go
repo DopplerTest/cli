@@ -212,36 +212,27 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 	}
 	hostname, _ := os.Hostname()
 	tokenName := fmt.Sprintf("agent-proxy %s/%s (%s)", project, config, hostname)
-	token, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login, project, config, tokenName, time.Time{}, "read")
-	if !apiErr.IsNil() {
-		return nil, nil, fmt.Errorf("unable to create a service token for the proxy. %s: %w", apiErr.Message, apiErr.Unwrap())
-	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	entry := proxy.ConfigEntry{
-		ID:             info.Slug,
-		Project:        project,
-		Config:         config,
-		WorkplaceSlug:  actor.Workplace.Slug,
-		WorkplaceName:  actor.Workplace.Name,
-		TokenSlug:      token.Slug,
-		TokenName:      tokenName,
-		TokenExpiresAt: token.ExpiresAt,
-		AddedAt:        now,
+		ID:            info.Slug,
+		Project:       project,
+		Config:        config,
+		WorkplaceSlug: actor.Workplace.Slug,
+		WorkplaceName: actor.Workplace.Name,
+		TokenName:     tokenName,
+		AddedAt:       now,
 	}
-	// A token that ends up in no entry would stay live in Doppler with nothing to
-	// revoke it, so any failure from here on revokes it, and removes the config's
-	// folder when this run made it.
+	// The token is minted under the write lock, right before the save that keeps a
+	// cleanup record of it, so a command stopped while it waits for the lock leaves no
+	// token behind. The token is used by nothing until the entry is saved, in the same
+	// lock, with the save that drops the record. Any failure after the mint revokes the
+	// token, and removes the config's folder when this run made it.
+	owner := proxyLogin{options: localConfig, workplace: actor.Workplace.Slug}
+	var token models.ConfigServiceToken
+	var minted proxy.CleanupEntry
+	var kept *proxy.CleanupEntry
 	madeDir := false
-	revoke := func(cause error) error {
-		if madeDir {
-			_ = os.RemoveAll(proxy.ConfigDir(entry.ID))
-		}
-		if apiErr := http.DeleteConfigServiceToken(host, verifyTLS, login, project, config, token.Slug, ""); !apiErr.IsNil() {
-			return fmt.Errorf("%w. The service token %q could not be revoked, so delete it in Doppler: %s", cause, tokenName, apiErr.Message)
-		}
-		return cause
-	}
 	var saved *proxy.ProxyState
 	err = proxy.WithWriteLock(func() error {
 		state, err := proxy.LoadState()
@@ -251,6 +242,23 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 		if existing, ok := state.FindConfig(entry.ID); ok {
 			return alreadyAddedError(existing)
 		}
+		created, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login, project, config, tokenName, time.Time{}, "read")
+		if !apiErr.IsNil() {
+			return fmt.Errorf("unable to create a service token for the proxy. %s: %w", apiErr.Message, apiErr.Unwrap())
+		}
+		token = created
+		entry.TokenSlug, entry.TokenExpiresAt = token.Slug, token.ExpiresAt
+		minted = proxy.CleanupEntry{ConfigID: entry.ID, WorkplaceSlug: entry.WorkplaceSlug, Project: project, Config: config, TokenSlug: token.Slug}
+		rec, err := keptForCleanup(minted, []byte(token.Token+"\n"))
+		if err != nil {
+			return err
+		}
+		state.Cleanup = append(state.Cleanup, rec)
+		if err := proxy.SaveState(state); err != nil {
+			_ = os.Remove(rec.TokenFile)
+			return err
+		}
+		kept = &rec
 		_, statErr := os.Stat(proxy.ConfigDir(entry.ID))
 		madeDir = errors.Is(statErr, os.ErrNotExist)
 		if err := proxy.WriteFileAtomic(proxy.ConfigTokenPath(entry.ID), []byte(token.Token+"\n")); err != nil {
@@ -273,6 +281,7 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 			return err
 		}
 		state.Configs = append(state.Configs, entry)
+		state.Cleanup = withoutCleanup(state.Cleanup, minted.TokenSlug)
 		if state.GlobalLink == "" {
 			link, err := state.NewLink(entry.ID, "", now)
 			if err != nil {
@@ -282,10 +291,20 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 			state.GlobalLink = link.ID
 		}
 		saved = state
-		return proxy.SaveState(state)
+		if err := proxy.SaveState(state); err != nil {
+			return err
+		}
+		_ = os.Remove(rec.TokenFile)
+		return nil
 	})
 	if err != nil {
-		return nil, nil, revoke(err)
+		if madeDir {
+			_ = os.RemoveAll(proxy.ConfigDir(entry.ID))
+		}
+		if token.Slug == "" {
+			return nil, nil, err
+		}
+		return nil, nil, owner.revokeMinted(minted, token.Token, kept, tokenName, err)
 	}
 	added, _ := saved.FindConfig(entry.ID)
 	return saved, added, nil
