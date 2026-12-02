@@ -32,7 +32,7 @@ import (
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
-// Reloader is an engine that can take a change of policy while it runs. Restarting
+// Reloader is a proxy that can take a change of policy while it runs. Restarting
 // the proxy instead would drop the first-use bindings and brokered tokens it holds.
 type Reloader interface {
 	Reload(agentproxy.Policy) error
