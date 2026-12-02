@@ -24,9 +24,9 @@ import (
 	"strings"
 	"sync"
 
-	agentproxy "github.com/DopplerTest/agent-proxy"
 	"github.com/DopplerHQ/cli/pkg/controllers"
 	"github.com/DopplerHQ/cli/pkg/models"
+	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
 // dopplerSource is the real SecretSource: it reads the configured project/config
