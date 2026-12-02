@@ -16,6 +16,7 @@ limitations under the License.
 package utils
 
 import (
+	"context"
 	"math/rand"
 	"time"
 )
@@ -25,6 +26,12 @@ func init() {
 }
 
 func Retry(attempts int, sleep time.Duration, f func() error) error {
+	return RetryContext(context.Background(), attempts, sleep, f)
+}
+
+// RetryContext is Retry with a wait between attempts that ends when ctx does. It then
+// returns the last attempt's error.
+func RetryContext(ctx context.Context, attempts int, sleep time.Duration, f func() error) error {
 	if err := f(); err != nil {
 		if s, ok := err.(StopRetry); ok {
 			// Return the original error for later checking
@@ -36,8 +43,14 @@ func Retry(attempts int, sleep time.Duration, f func() error) error {
 			jitter := time.Duration(rand.Int63n(int64(sleep))) // #nosec G404
 			sleep = sleep + jitter/2
 
-			time.Sleep(sleep)
-			return Retry(attempts, 2*sleep, f)
+			wait := time.NewTimer(sleep)
+			select {
+			case <-ctx.Done():
+				wait.Stop()
+				return err
+			case <-wait.C:
+			}
+			return RetryContext(ctx, attempts, 2*sleep, f)
 		}
 		return err
 	}

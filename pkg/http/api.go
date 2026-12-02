@@ -16,6 +16,7 @@ limitations under the License.
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -278,6 +279,11 @@ func DownloadSecrets(host string, verifyTLS bool, apiKey string, project string,
 
 // GetSecrets for specified project and config
 func GetSecrets(host string, verifyTLS bool, apiKey string, project string, config string, secrets []string, includeDynamicSecrets bool, dynamicSecretsTTL time.Duration) ([]byte, Error) {
+	return GetSecretsContext(context.Background(), host, verifyTLS, apiKey, project, config, secrets, includeDynamicSecrets, dynamicSecretsTTL)
+}
+
+// GetSecretsContext is GetSecrets with a request that ends when ctx does.
+func GetSecretsContext(ctx context.Context, host string, verifyTLS bool, apiKey string, project string, config string, secrets []string, includeDynamicSecrets bool, dynamicSecretsTTL time.Duration) ([]byte, Error) {
 	var params []queryParam
 	params = append(params, queryParam{Key: "project", Value: project})
 	params = append(params, queryParam{Key: "config", Value: config})
@@ -299,7 +305,7 @@ func GetSecrets(host string, verifyTLS bool, apiKey string, project string, conf
 
 	headers := apiKeyHeader(apiKey)
 	headers["Accept"] = "application/json"
-	statusCode, _, response, err := GetRequest(url, verifyTLS, headers)
+	statusCode, _, response, err := GetRequestContext(ctx, url, verifyTLS, headers)
 	if err != nil {
 		return nil, Error{Err: err, Message: "Unable to fetch secrets", Code: statusCode}
 	}

@@ -72,7 +72,12 @@ func generateURL(host string, uri string, params []queryParam) (*url.URL, error)
 
 // GetRequest perform HTTP GET
 func GetRequest(url *url.URL, verifyTLS bool, headers map[string]string) (int, http.Header, []byte, error) {
-	req, err := http.NewRequest("GET", url.String(), nil)
+	return GetRequestContext(context.Background(), url, verifyTLS, headers)
+}
+
+// GetRequestContext performs an HTTP GET that ends, retries included, when ctx does.
+func GetRequestContext(ctx context.Context, url *url.URL, verifyTLS bool, headers map[string]string) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url.String(), nil)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -241,7 +246,7 @@ func request(req *http.Request, verifyTLS bool, allowTimeout bool, allowRetry bo
 	var response *http.Response
 	response = nil
 
-	err = utils.Retry(RequestAttempts, 500*time.Millisecond, func() error {
+	err = utils.RetryContext(req.Context(), RequestAttempts, 500*time.Millisecond, func() error {
 		// disable semgrep rule b/c we properly check that resp isn't nil before using it within the err block
 		resp, err := client.Do(req) // nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 		if err != nil {

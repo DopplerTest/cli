@@ -88,7 +88,7 @@ var dopplerMetadata = map[string]bool{
 	"DOPPLER_ENVIRONMENT": true,
 }
 
-func (s *dopplerSource) load() (map[string]string, error) {
+func (s *dopplerSource) load(ctx context.Context) (map[string]string, error) {
 	opts := s.config
 	if s.tokenPath != "" {
 		token, err := os.ReadFile(s.tokenPath)
@@ -103,7 +103,7 @@ func (s *dopplerSource) load() (map[string]string, error) {
 		opts.EnclaveProject.Value = ""
 		opts.EnclaveConfig.Value = ""
 	}
-	computed, err := controllers.GetSecrets(opts)
+	computed, err := controllers.GetSecretsContext(ctx, opts)
 	if !err.IsNil() {
 		return nil, err.Unwrap()
 	}
@@ -140,8 +140,8 @@ func (s *dopplerSource) load() (map[string]string, error) {
 	return m, nil
 }
 
-func (s *dopplerSource) List(_ context.Context) ([]string, error) {
-	m, err := s.load()
+func (s *dopplerSource) List(ctx context.Context) ([]string, error) {
+	m, err := s.load(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -153,13 +153,13 @@ func (s *dopplerSource) List(_ context.Context) ([]string, error) {
 	return names, nil
 }
 
-func (s *dopplerSource) Fetch(_ context.Context, ref agentproxy.SecretRef) (string, error) {
+func (s *dopplerSource) Fetch(ctx context.Context, ref agentproxy.SecretRef) (string, error) {
 	s.mu.Lock()
 	m := s.secrets
 	s.mu.Unlock()
 	if m == nil {
 		var err error
-		if m, err = s.load(); err != nil {
+		if m, err = s.load(ctx); err != nil {
 			return "", err
 		}
 	}

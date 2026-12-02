@@ -16,6 +16,7 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,9 +88,14 @@ type MountOptions struct {
 }
 
 func GetSecrets(config models.ScopedOptions) (map[string]models.ComputedSecret, Error) {
+	return GetSecretsContext(context.Background(), config)
+}
+
+// GetSecretsContext is GetSecrets with a request that ends when ctx does.
+func GetSecretsContext(ctx context.Context, config models.ScopedOptions) (map[string]models.ComputedSecret, Error) {
 	utils.RequireValue("token", config.Token.Value)
 
-	response, err := http.GetSecrets(config.APIHost.Value, utils.GetBool(config.VerifyTLS.Value, true), config.Token.Value, config.EnclaveProject.Value, config.EnclaveConfig.Value, nil, false, 0)
+	response, err := http.GetSecretsContext(ctx, config.APIHost.Value, utils.GetBool(config.VerifyTLS.Value, true), config.Token.Value, config.EnclaveProject.Value, config.EnclaveConfig.Value, nil, false, 0)
 	if !err.IsNil() {
 		return nil, Error{Err: err.Unwrap(), Message: err.Message}
 	}

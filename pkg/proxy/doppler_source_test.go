@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/models"
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -160,5 +161,59 @@ func TestASecretWithAnInvalidNameIsReportedOnce(t *testing.T) {
 	}
 	if skipped := events.of("secret_skipped"); len(skipped) != 2 || skipped[1].Secret != "ALSO.BAD" {
 		t.Fatalf("after a new invalid name, secret_skipped events = %+v", skipped)
+	}
+}
+
+// The proxy library bounds a read of the secrets with its context, so an API that
+// does not answer cannot hold a refresh, and the requests waiting on it, for the
+// minute and more of the HTTP client's own timeouts and retries.
+func TestSourceForConfigStopsAReadWhenItsContextEnds(t *testing.T) {
+	useTempHome(t)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		case <-time.After(3 * time.Second):
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "secrets": map[string]any{}})
+	}))
+	defer server.Close()
+	defer close(release)
+	entry := ConfigEntry{ID: "cfg-1"}
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	src := SourceForConfig(entry, models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := src.List(ctx)
+	if elapsed := time.Since(start); err == nil || elapsed > 2*time.Second {
+		t.Fatalf("List() returned %v after %s, want an error soon after the context ends", err, elapsed)
+	}
+}
+
+// An API that keeps asking the client to retry cannot hold a read past its context
+// either: the wait between attempts ends with the context.
+func TestSourceForConfigStopsRetryingWhenItsContextEnds(t *testing.T) {
+	useTempHome(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	entry := ConfigEntry{ID: "cfg-1"}
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	src := SourceForConfig(entry, models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := src.List(ctx)
+	if elapsed := time.Since(start); err == nil || elapsed > 450*time.Millisecond {
+		t.Fatalf("List() returned %v after %s, want an error soon after the context ends", err, elapsed)
 	}
 }
