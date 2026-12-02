@@ -48,7 +48,8 @@ type PolicyBuilder struct {
 	ExtraPassthrough []string
 	// Logf reports what has no event, such as a policy key that is ignored.
 	Logf func(string, ...any)
-	// Events receives a config_not_added event for each config left out.
+	// Events receives a config_not_added event for each config left out, and a
+	// secret_skipped event for each secret name that cannot be served.
 	Events agentproxy.EventSink
 
 	mu      sync.Mutex
@@ -200,7 +201,8 @@ func (b *PolicyBuilder) source(entry ConfigEntry) *servedSource {
 	if s, ok := b.sources[entry.ID]; ok {
 		return s
 	}
-	inner := SourceForConfig(entry, b.Base)
+	var inner *dopplerSource
+	inner = sourceForConfig(entry, b.Base, func(names []string) { b.reportInvalidNames(entry, inner, names) })
 	s := &servedSource{
 		RefreshingSource: agentproxy.NewRefreshingSource(inner, agentproxy.RefreshOptions{Logf: b.Logf}),
 		inner:            inner,
@@ -349,6 +351,21 @@ func (b *PolicyBuilder) ReportNotAdded(err *PolicyFileError) {
 func (b *PolicyBuilder) reportServedAsBefore(err *PolicyFileError) {
 	reason := fmt.Sprintf("%v. Its policy is served as before until the file loads", err.Err)
 	b.emit(agentproxy.Event{Type: eventRefreshFailed, Config: err.Config.ID, Label: err.Config.Label(), Reason: reason})
+}
+
+// reportInvalidNames emits secret_skipped for each name in names that entry's config
+// has not reported before, labelled with the names Doppler gave the config on the load
+// that left it out.
+func (b *PolicyBuilder) reportInvalidNames(entry ConfigEntry, src ConfigSource, names []string) {
+	label := entry.Label()
+	if project, config := src.Names(); project != "" && config != "" {
+		label = ConfigEntry{Project: project, Config: config}.Label()
+	}
+	for _, name := range names {
+		b.reportOnce("skipped:"+entry.ID+":"+name, "", func() {
+			b.emit(agentproxy.Event{Type: eventSecretSkipped, Config: entry.ID, Label: label, Secret: name, Reason: invalidNameReason})
+		})
+	}
 }
 
 func (b *PolicyBuilder) emit(ev agentproxy.Event) {

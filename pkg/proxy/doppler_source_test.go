@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -120,5 +121,44 @@ func TestSourceForConfigFailsALoadWithAnEmptyTokenFile(t *testing.T) {
 	}
 	if _, err := SourceForConfig(entry, models.ScopedOptions{}).List(context.Background()); err == nil {
 		t.Fatal("List() with an empty token file succeeded")
+	}
+}
+
+// A secret whose name cannot be an environment variable is left out of the config.
+// That is said once for each name, not on every load, with a secret_skipped event
+// that names the config, by the names Doppler gives it now, and the cause.
+func TestASecretWithAnInvalidNameIsReportedOnce(t *testing.T) {
+	useTempHome(t)
+	api := &fakeSecretsAPI{secrets: map[string]string{"GITHUB_TOKEN": "ghp_real", "BAD-NAME": "x", "DOPPLER_PROJECT": "shop", "DOPPLER_CONFIG": "dev"}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	entry := testConfig("cfg-1", "web", "dev")
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	events := &eventRecorder{}
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}, Events: events}
+	src := b.source(entry)
+	for i := 0; i < 2; i++ {
+		if _, err := src.inner.List(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skipped := events.of("secret_skipped")
+	if len(skipped) != 1 {
+		t.Fatalf("secret_skipped events = %+v, want one for BAD-NAME", skipped)
+	}
+	if ev := skipped[0]; ev.Config != "cfg-1" || ev.Label != "shop/dev" || ev.Secret != "BAD-NAME" || !strings.Contains(ev.Reason, "not a valid environment variable name") {
+		t.Fatalf("secret_skipped = %+v", ev)
+	}
+
+	api.mu.Lock()
+	api.secrets["ALSO.BAD"] = "y"
+	api.mu.Unlock()
+	if _, err := src.inner.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if skipped := events.of("secret_skipped"); len(skipped) != 2 || skipped[1].Secret != "ALSO.BAD" {
+		t.Fatalf("after a new invalid name, secret_skipped events = %+v", skipped)
 	}
 }

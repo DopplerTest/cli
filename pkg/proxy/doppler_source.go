@@ -40,6 +40,10 @@ type dopplerSource struct {
 	// every load, in place of the token in config.
 	tokenPath string
 
+	// leftOut, when set, is handed the secret names each load leaves out because they
+	// are not valid variable names.
+	leftOut func(names []string)
+
 	mu      sync.Mutex
 	secrets map[string]string
 	project string
@@ -58,7 +62,13 @@ type ConfigSource interface {
 // project or config name, since the token picks the config, and so a rename in Doppler
 // does not break reads. base supplies the API host and the TLS setting.
 func SourceForConfig(entry ConfigEntry, base models.ScopedOptions) ConfigSource {
-	return &dopplerSource{config: base, tokenPath: ConfigTokenPath(entry.ID)}
+	return sourceForConfig(entry, base, nil)
+}
+
+// sourceForConfig is SourceForConfig with leftOut handed the secret names each load
+// leaves out because they are not valid variable names.
+func sourceForConfig(entry ConfigEntry, base models.ScopedOptions, leftOut func(names []string)) *dopplerSource {
+	return &dopplerSource{config: base, tokenPath: ConfigTokenPath(entry.ID), leftOut: leftOut}
 }
 
 func (s *dopplerSource) Names() (string, string) {
@@ -99,6 +109,7 @@ func (s *dopplerSource) load() (map[string]string, error) {
 	}
 	m := make(map[string]string, len(computed))
 	var project, name string
+	var invalid []string
 	for key, cs := range computed {
 		if cs.ComputedValue == nil {
 			continue
@@ -111,7 +122,10 @@ func (s *dopplerSource) load() (map[string]string, error) {
 		}
 		// A name that is not a valid variable name could not reach the agent's
 		// environment, and would not be safe to write into a policy file.
-		if !dopplerMetadata[key] && ValidSecretName(key) {
+		switch {
+		case !ValidSecretName(key):
+			invalid = append(invalid, key)
+		case !dopplerMetadata[key]:
 			m[key] = *cs.ComputedValue
 		}
 	}
@@ -119,6 +133,10 @@ func (s *dopplerSource) load() (map[string]string, error) {
 	s.secrets = m
 	s.project, s.name = project, name
 	s.mu.Unlock()
+	if s.leftOut != nil && len(invalid) > 0 {
+		sort.Strings(invalid)
+		s.leftOut(invalid)
+	}
 	return m, nil
 }
 
