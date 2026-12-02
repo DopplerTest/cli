@@ -72,6 +72,12 @@ directory: the config its doppler setup scope names, or the global link.`,
 			}
 			fmt.Println(string(out))
 		case "docker":
+			// docker run --env-file reads one variable per line.
+			for _, name := range slices.Sorted(maps.Keys(changed)) {
+				if strings.ContainsAny(changed[name], "\r\n") {
+					utils.HandleError(fmt.Errorf("%s holds a line break, which --format docker cannot carry. Use --format env or json", name))
+				}
+			}
 			fmt.Println(strings.Join(utils.MapToEnvFormat(changed, false), "\n"))
 		default:
 			fmt.Println(strings.Join(shellExports(changed), "\n"))

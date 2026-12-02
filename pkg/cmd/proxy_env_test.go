@@ -546,3 +546,13 @@ func TestProxyEnvFormatEvalsToExportedLiteralValues(t *testing.T) {
 		}
 	}
 }
+
+// docker --env-file reads one variable per line, so a value with a line break cannot
+// be written for it.
+func TestProxyEnvDockerFormatRefusesALineBreak(t *testing.T) {
+	home := runningProxyPassingByValue(t)
+	run := runCLI(t, home, "proxy", "env", "--format", "docker")
+	if run.code != 1 || run.stdout != "" || !strings.Contains(run.stderr, "MODEL_KEY") || !strings.Contains(run.stderr, "--format env or json") {
+		t.Fatalf("proxy env --format docker exited %d, printed %q: %s", run.code, run.stdout, run.stderr)
+	}
+}
