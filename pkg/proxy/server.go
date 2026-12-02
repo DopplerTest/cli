@@ -23,6 +23,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/DopplerHQ/cli/pkg/version"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
@@ -66,5 +67,6 @@ func NewServer(opts Options) (Server, error) {
 		AllowPrivateEgress: opts.AllowPrivateEgress,
 		Events:             opts.Events,
 		RunID:              opts.RunID,
+		Version:            version.ProgramVersion,
 	})
 }

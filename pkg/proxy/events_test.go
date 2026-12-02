@@ -23,7 +23,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/DopplerHQ/cli/pkg/version"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
@@ -45,9 +44,8 @@ func readEvents(t *testing.T) []map[string]any {
 	return events
 }
 
-// The app tells which CLI is running from proxy_started, which the library emits with
-// no version of its own.
-func TestProxyStartedCarriesTheCLIVersion(t *testing.T) {
+// Each event reaches both events.jsonl and the human log.
+func TestEventSinkWritesEachEventToBothLogs(t *testing.T) {
 	useTempHome(t)
 	if err := os.MkdirAll(Root(), 0o700); err != nil {
 		t.Fatal(err)
@@ -67,15 +65,11 @@ func TestProxyStartedCarriesTheCLIVersion(t *testing.T) {
 		t.Fatalf("events = %v", events)
 	}
 	started := events[0]
-	if started["type"] != "proxy_started" || started["version"] != version.ProgramVersion ||
-		started["listen_address"] != "127.0.0.1:14322" || started["pid"] != float64(42) {
-		t.Errorf("proxy_started = %v, want the version with the library's fields", started)
+	if started["type"] != "proxy_started" || started["listen_address"] != "127.0.0.1:14322" || started["pid"] != float64(42) {
+		t.Errorf("proxy_started = %v, want the library's fields", started)
 	}
-	if _, ok := events[1]["version"]; ok {
-		t.Errorf("proxy_stopped = %v, want no version", events[1])
-	}
-	if _, ok := fields["version"]; ok {
-		t.Error("the sink changed the library's map of fields")
+	if events[1]["type"] != "proxy_stopped" {
+		t.Errorf("events[1] = %v, want proxy_stopped", events[1])
 	}
 	if !strings.Contains(human.String(), "proxy started on 127.0.0.1:14322") {
 		t.Errorf("log = %q", human.String())

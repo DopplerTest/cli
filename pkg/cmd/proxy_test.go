@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
+	"github.com/DopplerHQ/cli/pkg/version"
 	"github.com/spf13/pflag"
 )
 
@@ -340,6 +341,7 @@ func TestProxyStartWritesItsEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := map[string]bool{}
+	var started map[string]any
 	waitUntil(t, "proxy_started and config_added in events.jsonl", func() bool {
 		data, _ := os.ReadFile(proxy.EventsPath())
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
@@ -348,9 +350,16 @@ func TestProxyStartWritesItsEvents(t *testing.T) {
 				continue
 			}
 			types[ev["type"].(string)] = true
+			if ev["type"] == "proxy_started" {
+				started = ev
+			}
 		}
 		return types["proxy_started"] && types["config_added"]
 	})
+	// The app tells which CLI is running from proxy_started.
+	if started["version"] != version.ProgramVersion {
+		t.Errorf("proxy_started = %v, want version %q", started, version.ProgramVersion)
+	}
 	data, _ := os.ReadFile(proxy.EventsPath())
 	if strings.Contains(string(data), "ghp_real") || strings.Contains(string(data), "dp.mask.") {
 		t.Fatalf("events.jsonl holds a value or a placeholder:\n%s", data)
