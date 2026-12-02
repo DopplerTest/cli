@@ -32,6 +32,7 @@ import (
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/printer"
 	"github.com/DopplerHQ/cli/pkg/utils"
+	"github.com/DopplerHQ/cli/pkg/version"
 	"github.com/spf13/cobra"
 )
 
@@ -279,7 +280,7 @@ func setSecrets(cmd *cobra.Command, args []string) {
 
 			utils.Print("Enter your secret value")
 			utils.Print("When finished, type two newlines followed by a period")
-			utils.Print("Run 'doppler secrets set --help' for more information")
+			utils.Print(fmt.Sprintf("Run '%s secrets set --help' for more information", version.ProgramName))
 			utils.Print("———————————————————— START INPUT ————————————————————")
 		}
 

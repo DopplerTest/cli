@@ -28,6 +28,14 @@ var PerformVersionCheck = true
 //	-ldflags "-X github.com/DopplerHQ/cli/pkg/version.SelfUpdate=false"
 var SelfUpdate = "true"
 
+// ProgramName is the name the CLI is run by, which its help, examples, completion scripts
+// and hints use for the command. A build that is installed beside the official CLI sets
+// another name, so neither replaces the other on the PATH. The Doppler product, the
+// ~/.doppler folder and the DOPPLER_ variables keep their names. Set it at build time:
+//
+//	-ldflags "-X github.com/DopplerHQ/cli/pkg/version.ProgramName=doppler-agent"
+var ProgramName = "doppler"
+
 // CanSelfUpdate reports whether this build may update itself.
 func CanSelfUpdate() bool {
 	selfUpdate, err := strconv.ParseBool(SelfUpdate)

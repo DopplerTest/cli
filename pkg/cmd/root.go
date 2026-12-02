@@ -145,7 +145,7 @@ func deprecatedCommand(newCommand string) {
 	if newCommand == "" {
 		utils.LogWarning("This command is deprecated")
 	} else {
-		utils.LogWarning(fmt.Sprintf("This command is deprecated, please use the \"doppler %s\" command", newCommand))
+		utils.LogWarning(fmt.Sprintf("This command is deprecated, please use the \"%s %s\" command", version.ProgramName, newCommand))
 	}
 }
 
@@ -165,6 +165,7 @@ func Execute() {
 	// initialize the wait group before executing the command
 	global.WaitGroup = new(sync.WaitGroup)
 
+	nameProgram(rootCmd, version.ProgramName)
 	err := rootCmd.Execute()
 
 	// wait for group before checking error

@@ -85,7 +85,7 @@ var completionInstallCmd = &cobra.Command{
 			if err := cmd.Root().GenBashCompletion(&buf); err != nil {
 				utils.HandleError(err, "Unable to generate bash completions.")
 			}
-			name = "doppler"
+			name = cmd.Root().Name()
 			if utils.IsMacOS() {
 				path = "/usr/local/etc/bash_completion.d"
 			} else {
@@ -96,7 +96,7 @@ var completionInstallCmd = &cobra.Command{
 				utils.HandleError(err, "Unable to generate zsh completions.")
 			}
 			// zsh completions file start with an underscore
-			name = "_doppler"
+			name = "_" + cmd.Root().Name()
 			// Try standard path first, fall back to user directory if not writable
 			standardPath := "/usr/local/share/zsh/site-functions"
 			if isDirectoryWritable(standardPath) {

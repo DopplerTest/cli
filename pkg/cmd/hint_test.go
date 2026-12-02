@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DopplerHQ/cli/pkg/version"
 	"github.com/zalando/go-keyring"
 )
 
@@ -32,12 +33,18 @@ import (
 // or a name of its choosing.
 const runCLIEnv = "DOPPLER_TEST_RUN_CLI"
 
+// programNameEnv gives the CLI a test starts the program name a build would set.
+const programNameEnv = "DOPPLER_TEST_PROGRAM_NAME"
+
 func TestMain(m *testing.M) {
 	// A token saved under a temporary home would go to the macOS keychain, which
 	// raises a dialog. The tests and the CLI they start use an in-memory keyring.
 	keyring.MockInit()
 	if os.Getenv(runCLIEnv) == "" {
 		os.Exit(m.Run())
+	}
+	if name := os.Getenv(programNameEnv); name != "" {
+		version.ProgramName = name
 	}
 	Execute()
 	os.Exit(0)
