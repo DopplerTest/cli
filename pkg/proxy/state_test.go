@@ -359,10 +359,14 @@ func TestAcquireLockIsNotRefusedByAReader(t *testing.T) {
 	if err := lockFile(probe, false); err != nil {
 		t.Fatal(err)
 	}
+	// The reader is done with the file before the deferred Close above runs.
+	unlocked := make(chan struct{})
 	go func() {
+		defer close(unlocked)
 		time.Sleep(100 * time.Millisecond)
 		unlockFile(probe)
 	}()
+	defer func() { <-unlocked }()
 	lock, err := AcquireLock()
 	if err != nil {
 		t.Fatalf("AcquireLock() while a reader held the lock for a moment: %v", err)
