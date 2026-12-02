@@ -18,9 +18,14 @@ package proxy
 
 import (
 	"io"
+	"maps"
 
+	"github.com/DopplerHQ/cli/pkg/version"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
+
+// eventProxyStarted is the event the proxy library emits once it listens.
+const eventProxyStarted = "proxy_started"
 
 // OpenEventSink opens events.jsonl, which keeps earlier runs and rotates by size, and
 // returns the sink a run reports its events to: one JSON line for each event there,
@@ -34,10 +39,19 @@ func OpenEventSink(runID string, humanLog io.Writer) (agentproxy.EventSink, io.C
 	return teeSink{agentproxy.NewJSONLinesSink(events, runID), agentproxy.NewLogSink(humanLog)}, events, nil
 }
 
-// teeSink hands each event to every sink in it.
+// teeSink hands each event to every sink in it. It adds the CLI's version to
+// proxy_started, which the library emits without one.
 type teeSink []agentproxy.EventSink
 
 func (t teeSink) Emit(ev agentproxy.Event) {
+	if ev.Type == eventProxyStarted {
+		fields := maps.Clone(ev.Fields)
+		if fields == nil {
+			fields = map[string]string{}
+		}
+		fields["version"] = version.ProgramVersion
+		ev.Fields = fields
+	}
 	for _, s := range t {
 		s.Emit(ev)
 	}
