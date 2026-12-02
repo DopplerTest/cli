@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
+	"github.com/spf13/pflag"
 )
 
 // A plain proxy start accepts connections from this machine only. A wider bind has to
@@ -42,6 +44,27 @@ func TestProxyStartListensOnLoopbackByDefault(t *testing.T) {
 	}
 	if proxy.DefaultListenAddress != "127.0.0.1:14322" {
 		t.Fatalf("proxy.yaml's default listen address = %q", proxy.DefaultListenAddress)
+	}
+}
+
+// proxy start has these flags, with this help, and no other. The proxy library is the
+// only proxy there is, so there is no engine to choose.
+func TestProxyStartFlagHelp(t *testing.T) {
+	want := map[string]string{
+		"address":              "address the proxy listens on (default listen_address in proxy.yaml)",
+		"log-file":             "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)",
+		"passthrough":          "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml",
+		"upstream-proxy":       "chain the proxy's own outbound connections through another HTTP proxy (e.g. http://127.0.0.1:3128 in a devcontainer)",
+		"allow-private-egress": "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)",
+	}
+	got := map[string]string{}
+	proxyStartCmd.LocalNonPersistentFlags().VisitAll(func(f *pflag.Flag) {
+		if f.Name != "help" {
+			got[f.Name] = f.Usage
+		}
+	})
+	if !maps.Equal(got, want) {
+		t.Errorf("proxy start's flags = %q, want %q", got, want)
 	}
 }
 

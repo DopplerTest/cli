@@ -94,12 +94,6 @@ var proxyStartCmd = &cobra.Command{
 takes a change to the links or to a config's policy while it runs.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		engineName, _ := cmd.Flags().GetString("engine")
-		factory, ok := proxy.Get(engineName)
-		if !ok {
-			utils.HandleError(fmt.Errorf("unknown proxy engine %q (available: %s)", engineName, strings.Join(proxy.Names(), ", ")))
-		}
-
 		lock, err := proxy.AcquireLock()
 		var running *proxy.AlreadyRunningError
 		if errors.As(err, &running) {
@@ -206,7 +200,7 @@ takes a change to the links or to a config's policy while it runs.`,
 		}
 		defer eventsLog.Close()
 
-		engine, err := factory(proxy.Options{
+		server, err := newProxyServer(proxy.Options{
 			ListenAddr:         address,
 			MaskKey:            maskKey,
 			Policy:             policy,
@@ -221,7 +215,7 @@ takes a change to the links or to a config's policy while it runs.`,
 			utils.HandleError(err)
 		}
 
-		if reloader, ok := engine.(proxy.Reloader); ok {
+		if reloader, ok := server.(proxy.Reloader); ok {
 			reload := proxy.ReloadOnChange(reloader, builder, policy, logger.Printf)
 			reported := address
 			go watcher.Watch(ctx, configCheckInterval, func() {
@@ -249,9 +243,9 @@ takes a change to the links or to a config's policy while it runs.`,
 		if label := proxy.LabelOf(policy); label != "" {
 			utils.Log(fmt.Sprintf("Serving %s", label))
 		}
-		utils.Log(fmt.Sprintf("Starting proxy engine %q on %s (press Ctrl-C to stop)", engineName, address))
+		utils.Log(fmt.Sprintf("Starting the proxy on %s (press Ctrl-C to stop)", address))
 		utils.Log(fmt.Sprintf("Logs: %s", logPath))
-		if err := engine.Start(ctx); err != nil {
+		if err := server.Start(ctx); err != nil {
 			utils.HandleError(err)
 		}
 	},
@@ -382,11 +376,16 @@ func isLoopbackAddress(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// newProxyServer builds the proxy that proxy start runs. It is a variable for the
+// end-to-end tests only, which replace it to trust a local upstream's certificate. A
+// replacement can weaken how the proxy checks upstream TLS, so it must keep every
+// setting of the options it is given.
+var newProxyServer = proxy.NewServer
+
 // configCheckInterval is how often a running proxy looks for a saved change.
 const configCheckInterval = 250 * time.Millisecond
 
 func init() {
-	proxyStartCmd.Flags().String("engine", "masked-hash", "proxy engine to run")
 	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on (default listen_address in proxy.yaml)")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)")
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml")
