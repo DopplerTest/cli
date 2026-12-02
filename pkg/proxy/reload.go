@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -316,6 +318,70 @@ func (b *PolicyBuilder) SyncServedStubs(ctx context.Context, entries []ConfigEnt
 		}()
 	}
 	syncs.Wait()
+}
+
+// SyncStubsOnChange returns a sink that hands each event to next, and syncs the
+// binding stubs of a config when a secrets_changed event reports names added or
+// removed upstream, as a config first served does. The proxy emits while it holds its
+// reload lock, and a sync writes the policy file a reload reads, so Emit only queues
+// the config and one goroutine runs the syncs until ctx ends.
+func (b *PolicyBuilder) SyncStubsOnChange(ctx context.Context, next agentproxy.EventSink) agentproxy.EventSink {
+	sink := &stubSyncSink{next: next, wake: make(chan struct{}, 1), pending: map[string]bool{}}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sink.wake:
+			}
+			state, err := LoadState()
+			if err != nil {
+				b.logf("agent-proxy: unable to sync the binding stubs of configs whose secrets changed: %v", err)
+				continue
+			}
+			var entries []ConfigEntry
+			for _, id := range sink.take() {
+				if entry, ok := state.FindConfig(id); ok {
+					entries = append(entries, *entry)
+				}
+			}
+			b.SyncServedStubs(ctx, entries)
+		}
+	}()
+	return sink
+}
+
+// stubSyncSink is the sink SyncStubsOnChange returns. pending are the IDs of the
+// configs waiting for a sync, and wake is sent to when one is added.
+type stubSyncSink struct {
+	next agentproxy.EventSink
+	wake chan struct{}
+
+	mu      sync.Mutex
+	pending map[string]bool
+}
+
+func (s *stubSyncSink) Emit(ev agentproxy.Event) {
+	s.next.Emit(ev)
+	if ev.Type != eventSecretsChanged || ev.Fields["added"] == "" && ev.Fields["removed"] == "" {
+		return
+	}
+	s.mu.Lock()
+	s.pending[ev.Config] = true
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// take returns the pending config IDs and clears them.
+func (s *stubSyncSink) take() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := slices.Sorted(maps.Keys(s.pending))
+	clear(s.pending)
+	return ids
 }
 
 // SyncBindingStubs lists entry's secret names once with src, adds a binding stub for

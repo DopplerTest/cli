@@ -24,6 +24,8 @@ import (
 
 // The event types the CLI emits or reads, as the event contract names them.
 const (
+	// eventSecretsChanged is a config whose secrets the proxy found changed upstream.
+	eventSecretsChanged = "secrets_changed"
 	// eventConfigNotAdded is a config the proxy cannot serve, such as one whose
 	// policy file does not load.
 	eventConfigNotAdded = "config_not_added"
