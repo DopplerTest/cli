@@ -17,9 +17,11 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -53,11 +55,68 @@ func requireProxyLogin(cmd *cobra.Command) proxyLogin {
 // errOtherWorkplace is a revoke that waits for a login in the token's workplace.
 var errOtherWorkplace = errors.New("the token belongs to another workplace than your login")
 
-// revoke revokes a service token as D22 says. In the login's own workplace it deletes
-// the token by its slug, which sends no email. A token from another workplace is
-// revoked with the token itself only when byToken is set, since that emails every user
-// who can manage service tokens on its config.
+// errTokenInUse is a revoke refused because an added config may still read with the
+// token.
+var errTokenInUse = errors.New("an added config may still read with the token")
+
+// inUse reports whether an added config may still read with rec's token, and says so
+// whenever it cannot tell. rotate writes the new token file before the save that names
+// the new token, so a rotate that stops in between leaves the record of a token that
+// the config's file holds. A record with no token copy is written only by the save that
+// follows the file write which replaced its token, so its token is in no file unless
+// proxy.yaml still names its slug.
+//
+// The check runs under the write lock, so it never sees a rotate part way, such as a
+// token file that holds the new token before a failed save puts the old one back. Once
+// the check finds a token unused, no later write puts it back in a file, since add and
+// rotate write only a token they just minted, or the one the file held when they
+// started.
+func inUse(rec proxy.CleanupEntry) bool {
+	busy := true
+	_ = proxy.WithWriteLock(func() error {
+		busy = inUseLocked(rec)
+		return nil
+	})
+	return busy
+}
+
+func inUseLocked(rec proxy.CleanupEntry) bool {
+	state, err := proxy.LoadState()
+	if err != nil {
+		return true
+	}
+	entry, ok := state.FindConfig(rec.ConfigID)
+	if !ok {
+		return false
+	}
+	if entry.TokenSlug == rec.TokenSlug {
+		return true
+	}
+	if rec.TokenFile == "" {
+		return false
+	}
+	kept, err := os.ReadFile(rec.TokenFile)
+	if err != nil {
+		return true
+	}
+	current, err := os.ReadFile(proxy.ConfigTokenPath(rec.ConfigID))
+	return err != nil || strings.TrimSpace(string(current)) == strings.TrimSpace(string(kept))
+}
+
+// revoke revokes a service token as D22 says, unless an added config may still read
+// with it.
 func (l proxyLogin) revoke(rec proxy.CleanupEntry, byToken bool) error {
+	if inUse(rec) {
+		return errTokenInUse
+	}
+	return l.revokeUnused(rec, byToken)
+}
+
+// revokeUnused revokes a service token that no config reads with. In the login's own
+// workplace it deletes the token by its slug, which sends no email. A token from
+// another workplace is revoked with the token itself only when byToken is set, since
+// that emails every user who can manage service tokens on its config.
+func (l proxyLogin) revokeUnused(rec proxy.CleanupEntry, byToken bool) error {
 	host, verifyTLS := l.options.APIHost.Value, utils.GetBool(l.options.VerifyTLS.Value, true)
 	if rec.WorkplaceSlug == l.workplace {
 		if apiErr := http.DeleteConfigServiceToken(host, verifyTLS, l.options.Token.Value, rec.Project, rec.Config, rec.TokenSlug, ""); !apiErr.IsNil() {
@@ -79,9 +138,19 @@ func (l proxyLogin) revoke(rec proxy.CleanupEntry, byToken bool) error {
 }
 
 // retryCleanup revokes the cleanup records of the login's workplace, and with byToken
-// those of every other workplace too, and drops each one that is revoked.
+// those of every other workplace too, and drops each one that is revoked. It reads the
+// records under the write lock, so it never sees the record of a token that another
+// command has minted and is still putting in place.
 func (l proxyLogin) retryCleanup(byToken bool) {
-	state, err := proxy.LoadState()
+	var state *proxy.ProxyState
+	err := proxy.WithWriteLock(func() error {
+		var err error
+		if state, err = proxy.LoadState(); err != nil {
+			return err
+		}
+		removeUnkeptCopies(state)
+		return nil
+	})
 	if err != nil {
 		return
 	}
@@ -96,28 +165,180 @@ func (l proxyLogin) retryCleanup(byToken bool) {
 		}
 		revoked = append(revoked, rec.TokenSlug)
 	}
-	if len(revoked) == 0 {
-		return
+	if err := dropCleanup(revoked...); err != nil {
+		utils.LogDebugError(err)
 	}
-	err = proxy.WithWriteLock(func() error {
+}
+
+// dropCleanup drops the cleanup records of tokens that are revoked, with their token
+// files.
+func dropCleanup(tokenSlugs ...string) error {
+	if len(tokenSlugs) == 0 {
+		return nil
+	}
+	return proxy.WithWriteLock(func() error {
 		state, err := proxy.LoadState()
 		if err != nil {
 			return err
 		}
+		var dropped []proxy.CleanupEntry
 		state.Cleanup = slices.DeleteFunc(state.Cleanup, func(rec proxy.CleanupEntry) bool {
-			if !slices.Contains(revoked, rec.TokenSlug) {
+			if !slices.Contains(tokenSlugs, rec.TokenSlug) {
 				return false
 			}
-			if rec.TokenFile != "" {
-				_ = os.Remove(rec.TokenFile)
-			}
+			dropped = append(dropped, rec)
 			return true
 		})
-		return proxy.SaveState(state)
+		// The copies go only once no saved record points at them, so a failed save
+		// leaves each record with its copy.
+		if err := proxy.SaveState(state); err != nil {
+			return err
+		}
+		removeCopies(dropped)
+		return nil
 	})
-	if err != nil {
+}
+
+// revokeKept revokes a token that has a cleanup record, and drops the record once the
+// revoke succeeds.
+func (l proxyLogin) revokeKept(rec proxy.CleanupEntry, byToken bool) error {
+	if err := l.revoke(rec, byToken); err != nil {
+		return err
+	}
+	if err := dropCleanup(rec.TokenSlug); err != nil {
 		utils.LogDebugError(err)
 	}
+	return nil
+}
+
+// revokeMinted revokes a token minted for a change that failed with cause. kept is the
+// cleanup record of the token when one was saved, and the revoke keeps it when it
+// fails. A token with no record yet is in no config's file, and when its revoke fails
+// a record is saved to try again.
+func (l proxyLogin) revokeMinted(minted proxy.CleanupEntry, token string, kept *proxy.CleanupEntry, tokenName string, cause error) error {
+	if kept != nil {
+		if err := l.revokeKept(*kept, false); err != nil {
+			return fmt.Errorf("%w. The service token %q could not be revoked (%v). It is kept to try again", cause, tokenName, err)
+		}
+		return cause
+	}
+	err := l.revokeUnused(minted, false)
+	if err == nil {
+		return cause
+	}
+	keepErr := proxy.WithWriteLock(func() error {
+		state, err := proxy.LoadState()
+		if err != nil {
+			return err
+		}
+		rec, err := keptForCleanup(minted, []byte(token+"\n"))
+		if err != nil {
+			return err
+		}
+		state.Cleanup = append(state.Cleanup, rec)
+		if err := proxy.SaveState(state); err != nil {
+			_ = os.Remove(rec.TokenFile)
+			return err
+		}
+		return nil
+	})
+	if keepErr != nil {
+		return fmt.Errorf("%w. The service token %q could not be revoked, so delete it in Doppler: %v", cause, tokenName, err)
+	}
+	return fmt.Errorf("%w. The service token %q could not be revoked (%v). It is kept to try again", cause, tokenName, err)
+}
+
+// keptForCleanup is rec with a copy of its token, which a revoke from outside the
+// token's workplace needs. token must be the token that rec's slug names.
+func keptForCleanup(rec proxy.CleanupEntry, token []byte) (proxy.CleanupEntry, error) {
+	kept := rec
+	kept.TokenFile = proxy.CleanupTokenPath(rec.TokenSlug)
+	return kept, proxy.WriteFileAtomic(kept.TokenFile, token)
+}
+
+// recordsOf are the cleanup records of configID's tokens. Once the config reads with
+// none of them, as after a rotate or a remove, each is revoked, including one that an
+// interrupted rotate left.
+func recordsOf(state *proxy.ProxyState, configID string) []proxy.CleanupEntry {
+	return slices.DeleteFunc(slices.Clone(state.Cleanup), func(rec proxy.CleanupEntry) bool { return rec.ConfigID != configID })
+}
+
+// removeCopies removes the token copies of records that were not saved.
+func removeCopies(records []proxy.CleanupEntry) {
+	for _, rec := range records {
+		if rec.TokenFile != "" {
+			_ = os.Remove(rec.TokenFile)
+		}
+	}
+}
+
+// removeUnkeptCopies removes each token copy in the cleanup folder that no record of
+// state keeps, as a command that stopped between writing a copy and saving or dropping
+// its record leaves. Callers hold the write lock, under which every copy is written
+// and saved.
+func removeUnkeptCopies(state *proxy.ProxyState) {
+	dir := filepath.Join(proxy.Root(), "cleanup")
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, file := range files {
+		path := filepath.Join(dir, file.Name())
+		if !slices.ContainsFunc(state.Cleanup, func(rec proxy.CleanupEntry) bool { return rec.TokenFile == path }) {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// heldToken is what a config's token file holds, with the slug Doppler gives that
+// token. slug is empty when the file or Doppler could not be read.
+type heldToken struct {
+	token []byte
+	slug  string
+}
+
+// heldToken reads configID's token file and asks Doppler which token it is. Callers
+// read it before they take the write lock, and recordsFor checks it under the lock.
+func (l proxyLogin) heldToken(configID string) heldToken {
+	token, err := os.ReadFile(proxy.ConfigTokenPath(configID))
+	if err != nil {
+		return heldToken{}
+	}
+	actor, apiErr := http.GetActorInfo(l.options.APIHost.Value, utils.GetBool(l.options.VerifyTLS.Value, true), strings.TrimSpace(string(token)))
+	if !apiErr.IsNil() {
+		return heldToken{token: token}
+	}
+	return heldToken{token: token, slug: actor.Slug}
+}
+
+// recordsFor are the cleanup records that keep entry's token once the config stops
+// using it. A record gets a copy of a token only when Doppler gave that token the
+// record's slug, so a revoke by the copy never stands in for another token. When the
+// file holds a token other than the one proxy.yaml names, as an interrupted rotate
+// leaves it, that token gets a record of its own unless one keeps it already.
+func recordsFor(state *proxy.ProxyState, entry proxy.ConfigEntry, held heldToken) ([]proxy.CleanupEntry, error) {
+	rec := cleanupFor(entry)
+	current, err := os.ReadFile(proxy.ConfigTokenPath(entry.ID))
+	if err != nil || held.slug == "" || !bytes.Equal(current, held.token) {
+		return []proxy.CleanupEntry{rec}, nil
+	}
+	if held.slug == entry.TokenSlug {
+		kept, err := keptForCleanup(rec, current)
+		return []proxy.CleanupEntry{kept}, err
+	}
+	records := []proxy.CleanupEntry{rec}
+	if slices.ContainsFunc(state.Cleanup, func(c proxy.CleanupEntry) bool { return c.TokenSlug == held.slug }) {
+		return records, nil
+	}
+	other := rec
+	other.TokenSlug = held.slug
+	kept, err := keptForCleanup(other, current)
+	return append(records, kept), err
+}
+
+// withoutCleanup is records without the record of tokenSlug.
+func withoutCleanup(records []proxy.CleanupEntry, tokenSlug string) []proxy.CleanupEntry {
+	return slices.DeleteFunc(records, func(rec proxy.CleanupEntry) bool { return rec.TokenSlug == tokenSlug })
 }
 
 // cleanupFor is the cleanup record of entry's current service token.
@@ -167,7 +388,8 @@ is added: run proxy use first.`,
 		view := proxyRemovedView{proxyConfigView: proxyConfigViewOf(state, entry)}
 		view.Links = []proxyLinkView{}
 		view.RemovedLinks = []proxyLinkView{}
-		var revokeErr error
+		held := login.heldToken(entry.ID)
+		var kept, toRevoke []proxy.CleanupEntry
 		err = proxy.WithWriteLock(func() error {
 			state, err := proxy.LoadState()
 			if err != nil {
@@ -180,24 +402,14 @@ is added: run proxy use first.`,
 			if err := refuseRemovingTheServedConfig(cmd, state, *current); err != nil {
 				return err
 			}
-			// The token is revoked only once the config is sure to go, so a refusal
-			// here never leaves a served config with a revoked token.
-			rec := cleanupFor(*current)
-			rec.TokenFile = proxy.ConfigTokenPath(entry.ID)
-			revokeErr = login.revoke(rec, byToken)
-			view.TokenRevoked = revokeErr == nil
-			if revokeErr != nil {
-				kept := cleanupFor(*current)
-				kept.TokenFile = proxy.CleanupTokenPath(kept.TokenSlug)
-				token, err := os.ReadFile(proxy.ConfigTokenPath(entry.ID))
-				if err != nil {
-					return err
-				}
-				if err := proxy.WriteFileAtomic(kept.TokenFile, token); err != nil {
-					return err
-				}
-				state.Cleanup = append(state.Cleanup, kept)
+			// The token is used by nothing once the config goes, so the save that removes
+			// the config keeps a cleanup record of it, and the token is revoked after.
+			if kept, err = recordsFor(state, *current, held); err != nil {
+				removeCopies(kept)
+				return err
 			}
+			state.Cleanup = append(state.Cleanup, kept...)
+			toRevoke = recordsOf(state, entry.ID)
 			for _, link := range state.LinksFor(entry.ID) {
 				view.RemovedLinks = append(view.RemovedLinks, proxyLinkViewOf(state, link))
 				_ = os.RemoveAll(proxy.LinkDir(link.ID))
@@ -208,6 +420,7 @@ is added: run proxy use first.`,
 			state.Links = slices.DeleteFunc(state.Links, func(l proxy.LinkEntry) bool { return l.Config == entry.ID })
 			state.Configs = slices.DeleteFunc(state.Configs, func(c proxy.ConfigEntry) bool { return c.ID == entry.ID })
 			if err := proxy.SaveState(state); err != nil {
+				removeCopies(kept)
 				return err
 			}
 			return os.RemoveAll(proxy.ConfigDir(entry.ID))
@@ -215,6 +428,13 @@ is added: run proxy use first.`,
 		if err != nil {
 			utils.HandleError(err)
 		}
+		var revokeErr error
+		for _, rec := range toRevoke {
+			if err := login.revokeKept(rec, byToken); err != nil && revokeErr == nil {
+				revokeErr = err
+			}
+		}
+		view.TokenRevoked = revokeErr == nil
 		switch {
 		case revokeErr == nil:
 		case errors.Is(revokeErr, errOtherWorkplace):
@@ -260,13 +480,13 @@ config from your login's workplace can be rotated.`,
 		}
 
 		host, verifyTLS := login.options.APIHost.Value, utils.GetBool(login.options.VerifyTLS.Value, true)
+		held := login.heldToken(entry.ID)
 		hostname, _ := os.Hostname()
 		tokenName := fmt.Sprintf("agent-proxy %s/%s (%s)", entry.Project, entry.Config, hostname)
-		token, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login.options.Token.Value, entry.Project, entry.Config, tokenName, time.Time{}, "read")
-		if !apiErr.IsNil() {
-			utils.HandleError(apiErr.Unwrap(), "unable to create a service token for the proxy. "+apiErr.Message)
-		}
-		old := cleanupFor(entry)
+		var token models.ConfigServiceToken
+		var minted proxy.CleanupEntry
+		var keptMinted *proxy.CleanupEntry
+		var olds, toRevoke []proxy.CleanupEntry
 		var rotated *proxy.ProxyState
 		err = proxy.WithWriteLock(func() error {
 			state, err := proxy.LoadState()
@@ -277,44 +497,66 @@ config from your login's workplace can be rotated.`,
 			if err != nil {
 				return err
 			}
-			old = cleanupFor(*current)
+			if current.TokenSlug != entry.TokenSlug {
+				return fmt.Errorf("the service token of %s changed while it was rotated", entry.Label())
+			}
+			// The token is minted under the lock, right before the save that records it,
+			// so a rotate stopped while it waits for the lock leaves no token behind.
+			created, apiErr := http.CreateConfigServiceToken(host, verifyTLS, login.options.Token.Value, entry.Project, entry.Config, tokenName, time.Time{}, "read")
+			if !apiErr.IsNil() {
+				return fmt.Errorf("unable to create a service token for the proxy. %s: %w", apiErr.Message, apiErr.Unwrap())
+			}
+			token = created
+			minted = proxy.CleanupEntry{ConfigID: entry.ID, WorkplaceSlug: login.workplace, Project: entry.Project, Config: entry.Config, TokenSlug: token.Slug}
+			// The new token is used by nothing until it is in place, so a cleanup record
+			// keeps it first.
+			rec, err := keptForCleanup(minted, []byte(token.Token+"\n"))
+			if err != nil {
+				return err
+			}
+			state.Cleanup = append(state.Cleanup, rec)
+			if err := proxy.SaveState(state); err != nil {
+				_ = os.Remove(rec.TokenFile)
+				return err
+			}
+			keptMinted = &rec
 			tokenPath := proxy.ConfigTokenPath(entry.ID)
 			previous, err := os.ReadFile(tokenPath)
 			if err != nil {
 				return err
 			}
+			// The old token is used by nothing once the new one is in place, so the same
+			// save keeps a cleanup record of it, and it is revoked after.
+			if olds, err = recordsFor(state, *current, held); err != nil {
+				removeCopies(olds)
+				return err
+			}
 			if err := proxy.WriteFileAtomic(tokenPath, []byte(token.Token+"\n")); err != nil {
+				removeCopies(olds)
 				return err
 			}
 			current.TokenSlug, current.TokenName, current.TokenExpiresAt = token.Slug, tokenName, token.ExpiresAt
+			state.Cleanup = append(withoutCleanup(state.Cleanup, minted.TokenSlug), olds...)
+			toRevoke = recordsOf(state, entry.ID)
 			rotated = state
 			if err := proxy.SaveState(state); err != nil {
 				// proxy.yaml still names the old token, so its file goes back too.
 				_ = proxy.WriteFileAtomic(tokenPath, previous)
+				removeCopies(olds)
 				return err
 			}
+			_ = os.Remove(rec.TokenFile)
 			return nil
 		})
-		if err != nil {
-			unused := proxy.CleanupEntry{WorkplaceSlug: login.workplace, Project: entry.Project, Config: entry.Config, TokenSlug: token.Slug}
-			if revokeErr := login.revoke(unused, false); revokeErr != nil {
-				err = fmt.Errorf("%w. The new service token %q could not be revoked, so delete it in Doppler", err, tokenName)
-			}
+		if err != nil && token.Slug == "" {
 			utils.HandleError(err)
 		}
-		if err := login.revoke(old, false); err != nil {
-			utils.LogWarning(fmt.Sprintf("The old service token of %s could not be revoked (%v). It is kept to try again.", entry.Label(), err))
-			keepErr := proxy.WithWriteLock(func() error {
-				state, err := proxy.LoadState()
-				if err != nil {
-					return err
-				}
-				state.Cleanup = append(state.Cleanup, old)
-				rotated = state
-				return proxy.SaveState(state)
-			})
-			if keepErr != nil {
-				utils.HandleError(keepErr)
+		if err != nil {
+			utils.HandleError(login.revokeMinted(minted, token.Token, keptMinted, tokenName, err))
+		}
+		for _, old := range toRevoke {
+			if err := login.revokeKept(old, false); err != nil {
+				utils.LogWarning(fmt.Sprintf("The old service token of %s could not be revoked (%v). It is kept to try again.", entry.Label(), err))
 			}
 		}
 		current, _ := rotated.FindConfig(entry.ID)

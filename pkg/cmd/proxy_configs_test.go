@@ -49,12 +49,32 @@ type fakeDoppler struct {
 	revokedByToken []string
 	// failRevoke makes every token deletion fail.
 	failRevoke bool
+	// minted are the slugs of the service tokens created.
+	minted []string
+	// audit, when set, runs at each request with its path and the slug a token
+	// deletion names, or "" for any other request.
+	audit func(path, revoking string)
 }
 
 type fakeConfig struct {
 	id      string
 	secrets map[string]string
 	tokens  []string
+	// slugs are the slugs of tokens, in the same order.
+	slugs []string
+}
+
+// serviceToken is the config and slug of a service token that is not revoked.
+func (f *fakeDoppler) serviceToken(token string) (key string, c *fakeConfig, slug string, ok bool) {
+	for key, c := range f.configs {
+		if i := slices.Index(c.tokens, token); i >= 0 {
+			if slices.Contains(f.revoked, c.slugs[i]) || slices.Contains(f.revokedByToken, token) {
+				return "", nil, "", false
+			}
+			return key, c, c.slugs[i], true
+		}
+	}
+	return "", nil, "", false
 }
 
 func newFakeDoppler(t *testing.T) (*fakeDoppler, *httptest.Server) {
@@ -107,8 +127,21 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	q := r.URL.Query()
 	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if f.audit != nil && r.URL.Path != "/v3/configs/config/tokens/token" {
+		f.audit(r.URL.Path, "")
+	}
 	switch r.URL.Path {
 	case "/v3/me":
+		if strings.HasPrefix(auth, "dp.st.") {
+			// A service token gets its own slug, and one that is revoked gets a 401.
+			_, _, slug, ok := f.serviceToken(auth)
+			if !ok {
+				writeAPIError(w, http.StatusUnauthorized, "Invalid Service token")
+				return
+			}
+			writeJSON(w, map[string]any{"workplace": map[string]any{"name": "Acme", "slug": "wp-1"}, "type": "service_token", "slug": slug})
+			return
+		}
 		writeJSON(w, map[string]any{"workplace": map[string]any{"name": "Acme", "slug": "wp-1"}, "type": "personal"})
 	case "/v3/configs/config":
 		c, ok := f.configs[q.Get("project")+"/"+q.Get("config")]
@@ -130,15 +163,20 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(c.tokens) > 1 {
 			slug += fmt.Sprintf("-%d", len(c.tokens))
 		}
+		c.slugs = append(c.slugs, slug)
+		f.minted = append(f.minted, slug)
 		writeJSON(w, map[string]any{"token": map[string]any{"name": body["name"], "key": token, "slug": slug, "access": "read"}})
 	case "/v3/configs/config/tokens/token":
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if f.audit != nil {
+			f.audit(r.URL.Path, fmt.Sprint(body["slug"]))
+		}
 		if f.failRevoke {
 			w.WriteHeader(http.StatusInternalServerError)
 			writeJSON(w, map[string]any{"messages": []string{"try again"}, "success": false})
 			return
 		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.revoked = append(f.revoked, fmt.Sprint(body["slug"]))
 		writeJSON(w, map[string]any{"success": true})
 	case "/v3/auth/revoke":
@@ -168,6 +206,54 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// auditTokens checks the proxy state on disk at each request to the fake API, which is
+// what a crash at that moment would leave. It returns each moment the state held a live
+// service token that no config uses and no cleanup record keeps, a revoke named a token
+// the state did not keep for cleanup, or a token was minted outside the write lock.
+func auditTokens(api *fakeDoppler) *[]string {
+	var problems []string
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	api.audit = func(path, revoking string) {
+		if path == "/v3/configs/config/tokens" {
+			// A token is minted only while the CLI holds the write lock, so a command
+			// stopped while it waits for the lock has minted nothing.
+			if held, known := writeLockHeld(); known && !held {
+				problems = append(problems, "a token was minted outside the write lock")
+			}
+		}
+		state, err := proxy.LoadState()
+		if err != nil {
+			problems = append(problems, err.Error())
+			return
+		}
+		used, kept := map[string]bool{}, map[string]bool{}
+		for _, c := range state.Configs {
+			used[c.TokenSlug] = true
+		}
+		for _, rec := range state.Cleanup {
+			kept[rec.TokenSlug] = true
+		}
+		for _, slug := range api.minted {
+			if !used[slug] && !kept[slug] && !slices.Contains(api.revoked, slug) {
+				problems = append(problems, slug+" is live, unused and has no cleanup record")
+			}
+		}
+		if revoking != "" && (used[revoking] || !kept[revoking]) {
+			problems = append(problems, "revoking "+revoking+", which has no cleanup record or is still in use")
+		}
+	}
+	return &problems
+}
+
+// writeAPIError answers as Doppler does when a request fails, with the JSON content
+// type set before the status, so the CLI reads the message.
+func writeAPIError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"messages": []string{message}, "success": false})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -395,8 +481,69 @@ func TestConfigsAddRevokesTheTokenWhenItCannotFinish(t *testing.T) {
 	if data, _ := os.ReadFile(proxy.ConfigDir("cfg-web-dev")); string(data) != "x" {
 		t.Fatal("configs add removed a file it did not make")
 	}
-	if len(readState(t, home).Configs) != 0 {
-		t.Fatal("the config was added")
+	if state := readState(t, home); len(state.Configs) != 0 || len(state.Cleanup) != 0 {
+		t.Fatalf("state after the failed add: %+v", state)
+	}
+	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-dev")); !os.IsNotExist(err) {
+		t.Fatalf("the revoked token is still kept: %v", err)
+	}
+}
+
+// A token minted for a config is kept by a cleanup record until the save that adds the
+// config, so a crash before that save leaves it to revoke, and a revoke that fails
+// keeps it for the next command with the login.
+func TestConfigsAddKeepsATokenItCouldNotRevoke(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	problems := auditTokens(api)
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if *problems != nil {
+		t.Fatalf("configs add left a token untracked: %v", *problems)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the add = %+v", state.Cleanup)
+	}
+
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	if err := proxy.WriteFileAtomic(proxy.ConfigDir("cfg-web-prd"), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	api.setFailRevoke(true)
+	run := addConfig(t, home, server.URL, "web", "prd")
+	if run.code == 0 || !strings.Contains(run.stderr, "It is kept to try again") {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	if len(state.Configs) != 1 || len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-prd" || state.Cleanup[0].ConfigID != "cfg-web-prd" {
+		t.Fatalf("state after the failed add: %+v", state)
+	}
+	if token, err := os.ReadFile(proxy.CleanupTokenPath("tok-cfg-web-prd")); err != nil || !strings.HasPrefix(string(token), "dp.st.prd.") {
+		t.Fatalf("the token kept for the revoke: %q, %v", token, err)
+	}
+
+	api.setFailRevoke(false)
+	if err := os.Remove(proxy.ConfigDir("cfg-web-prd")); err != nil {
+		t.Fatal(err)
+	}
+	if run := addConfig(t, home, server.URL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if !slices.Contains(api.revoked, "tok-cfg-web-prd") {
+		t.Fatalf("the next command with the login revoked %v", api.revoked)
+	}
+	state = readState(t, home)
+	if entry, ok := state.FindConfig("cfg-web-prd"); !ok || entry.TokenSlug != "tok-cfg-web-prd-2" || len(state.Cleanup) != 0 {
+		t.Fatalf("state after the retry: %+v", state)
+	}
+	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-prd")); !os.IsNotExist(err) {
+		t.Fatalf("the revoked token is still kept: %v", err)
+	}
+	if *problems != nil {
+		t.Fatalf("a token was left untracked: %v", *problems)
 	}
 }
 
