@@ -71,3 +71,9 @@ HTTPS: use HTTPS remotes, and give git the token for that one command, for examp
 `GITHUB_TOKEN` there is whichever variable holds the token. The empty helper comes
 first so that git does not read from, or save into, a credential store the user has
 set up. Nothing is saved this way.
+
+The Doppler CLI refuses some commands in this session: those that change the proxy,
+the rules for your secrets or the link you run under, and those that log in, log out
+or set up the CLI. When it says a command is not available inside a proxy run, ask
+the user to run it in their own terminal, and do not look for another way to make the
+change.

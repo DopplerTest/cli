@@ -248,7 +248,7 @@ func (r proxyRun) environ(base []string) []string {
 	}
 	return proxy.RunEnv{
 		Base:     base,
-		AgentEnv: append([]string{"HTTPS_PROXY=" + r.proxyURL, "HTTP_PROXY=" + r.proxyURL}, r.entries...),
+		AgentEnv: append(append([]string{"HTTPS_PROXY=" + r.proxyURL, "HTTP_PROXY=" + r.proxyURL}, r.entries...), proxyRunMarkEnv+"="+r.link.ID),
 		CAFiles:  files,
 		Config:   r.policy,
 	}.Environ()
@@ -275,6 +275,30 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 	found := func(link *proxy.LinkEntry) (*proxy.ProxyState, *proxy.LinkEntry, *proxy.ConfigEntry) {
 		entry, _ := state.FindConfig(link.Config)
 		return state, link, entry
+	}
+	// Inside a proxy run the link is the run's own. Another one, or a directory whose
+	// link may not exist yet, is refused, so a tool cannot move itself to other secrets.
+	if marked := proxyRunLink(); marked != "" {
+		id, _ := cmd.Flags().GetString("link")
+		useGlobal, _ := cmd.Flags().GetBool("global")
+		dir, _ := cmd.Flags().GetString("dir")
+		other := ""
+		switch {
+		case id != "" && id != marked:
+			other = " --link " + shellWord(id)
+		case useGlobal && state.GlobalLink != marked:
+			other = " --global"
+		case cmd.Flags().Changed("dir"):
+			other = " --dir " + shellWord(dir)
+		}
+		if other != "" {
+			utils.HandleError(notInsideProxyRun(hintCommand(cmd) + other))
+		}
+		link, ok := state.FindLink(marked)
+		if !ok {
+			utils.HandleError(fmt.Errorf("there is no link %s", marked))
+		}
+		return found(link)
 	}
 	if id, _ := cmd.Flags().GetString("link"); id != "" {
 		link, ok := state.FindLink(id)

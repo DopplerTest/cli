@@ -40,6 +40,7 @@ var rootCmd = &cobra.Command{
 	Short: "The official Doppler CLI",
 	Args:  cobra.NoArgs,
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		refuseInsideProxyRun(cmd)
 		loadFlags(cmd)
 		configuration.Setup()
 		configuration.LoadConfig()
