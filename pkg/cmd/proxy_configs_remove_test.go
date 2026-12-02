@@ -211,7 +211,7 @@ func TestConfigsRotateReplacesTheTokenAndRevokesTheOld(t *testing.T) {
 		t.Fatalf("token file before %q, after %q", before, after)
 	}
 	var printed map[string]any
-	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" {
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" || printed["token_revoked"] != true {
 		t.Fatalf("configs rotate printed %q: %v", run.stdout, err)
 	}
 	if strings.Contains(run.stdout, string(after)) || strings.Contains(run.stdout, "dp.st.") {
@@ -254,9 +254,13 @@ func TestConfigsRotateKeepsAnOldTokenItCouldNotRevoke(t *testing.T) {
 	api, apiURL, home := twoAddedConfigs(t)
 	problems := auditTokens(api)
 	api.setFailRevoke(true)
-	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL, "--json")
 	if run.code != 0 || !strings.Contains(run.stderr, "could not be revoked") {
 		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	var printed map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &printed); err != nil || printed["token_slug"] != "tok-cfg-web-dev-2" || printed["token_revoked"] != false {
+		t.Fatalf("configs rotate printed %q: %v", run.stdout, err)
 	}
 	state := readState(t, home)
 	entry, _ := state.FindConfig("cfg-web-dev")

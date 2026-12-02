@@ -420,6 +420,13 @@ func cleanupFor(entry proxy.ConfigEntry) proxy.CleanupEntry {
 	}
 }
 
+// proxyRotatedView is what configs rotate prints. TokenRevoked is false when the new
+// token is in place and the old one could not be revoked, so it is kept to try again.
+type proxyRotatedView struct {
+	proxyConfigView
+	TokenRevoked bool `json:"token_revoked"`
+}
+
 // proxyRemovedView is what configs remove prints. Links is empty, since the config has
 // no link once it is removed, and RemovedLinks are the links that went with it.
 type proxyRemovedView struct {
@@ -647,14 +654,16 @@ config from your login's workplace can be rotated.`,
 		if err != nil {
 			utils.HandleError(login.revokeMinted(minted, token.Token, keptMinted, tokenName, err))
 		}
+		revoked := true
 		for _, old := range toRevoke {
 			if err := login.revokeKept(old, false); err != nil {
+				revoked = false
 				utils.LogWarning(fmt.Sprintf("The old service token of %s could not be revoked (%v). It is kept to try again.", entry.Label(), err))
 			}
 		}
 		current, _ := rotated.FindConfig(entry.ID)
 		if utils.OutputJSON {
-			printer.JSON(proxyConfigViewOf(rotated, *current))
+			printer.JSON(proxyRotatedView{proxyConfigView: proxyConfigViewOf(rotated, *current), TokenRevoked: revoked})
 			return
 		}
 		utils.Print(fmt.Sprintf("Rotated the service token of %s", entry.Label()))
