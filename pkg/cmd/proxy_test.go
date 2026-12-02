@@ -54,7 +54,7 @@ func TestProxyStartFlagHelp(t *testing.T) {
 		"address":              "address the proxy listens on (default listen_address in proxy.yaml)",
 		"log-file":             "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)",
 		"passthrough":          "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml",
-		"upstream-proxy":       "chain the proxy's own outbound connections through another HTTP proxy (e.g. http://127.0.0.1:3128 in a devcontainer)",
+		"upstream-proxy":       "chain the proxy's own outbound connections through another HTTP proxy, such as http://127.0.0.1:3128",
 		"allow-private-egress": "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)",
 	}
 	got := map[string]string{}
