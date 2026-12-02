@@ -567,3 +567,81 @@ func TestConfigsRotateKeepsARefusedTokenUnderItsOwnConfig(t *testing.T) {
 		t.Fatalf("revoked %v with %v", api.revoked, *problems)
 	}
 }
+
+// A record whose token is already revoked, as when the save that drops a record fails
+// after its revoke, is dropped at the next retry. The same answer under names that now
+// belong to another config does not drop it, since its token may still be live.
+func TestConfigsRetryDropsTheRecordOfATokenThatIsGone(t *testing.T) {
+	_, apiURL, home := twoAddedConfigs(t)
+	if run := removeConfig(t, home, apiURL, "web/prd"); run.code != 0 {
+		t.Fatalf("configs remove exited %d: %s", run.code, run.stderr)
+	}
+	state := readState(t, home)
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: "tok-cfg-web-prd"}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the retry = %+v", state.Cleanup)
+	}
+}
+
+func TestConfigsRetryKeepsARecordWhoseNamesAreAnotherConfigs(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	// web/prd's token is live and kept only by a record with no token file, so its
+	// names cannot be read again after the rename.
+	state := readState(t, home)
+	state.Configs = slices.DeleteFunc(state.Configs, func(c proxy.ConfigEntry) bool { return c.ID == "cfg-web-prd" })
+	state.Cleanup = []proxy.CleanupEntry{{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: "tok-cfg-web-prd"}}
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	run := runCLI(t, home, "proxy", "configs", "rotate", "web/dev", "--token", "dp.ct.login", "--api-host", apiURL)
+	if run.code != 0 {
+		t.Fatalf("configs rotate exited %d: %s", run.code, run.stderr)
+	}
+	if slices.Contains(api.revoked, "tok-cfg-web-prd") {
+		t.Fatal("the token was revoked under another config's names")
+	}
+	if state := readState(t, home); len(state.Cleanup) != 1 || state.Cleanup[0].TokenSlug != "tok-cfg-web-prd" {
+		t.Fatalf("cleanup = %+v", state.Cleanup)
+	}
+}
+
+// A record keeps a copy of its token. Once Doppler no longer accepts that token the
+// record is dropped, even when its stored names now lead to another config, where a
+// slug delete can never succeed.
+func TestConfigsRetryDropsARecordWhoseTokenIsRefused(t *testing.T) {
+	api, apiURL, home := twoAddedConfigs(t)
+	token, slug := mintFor(t, apiURL, "web", "prd")
+	if apiErr := http.DeleteConfigServiceToken(apiURL, true, "dp.ct.login", "web", "prd", slug, ""); !apiErr.IsNil() {
+		t.Fatal(apiErr.Unwrap())
+	}
+	api.rename("web/prd", "web/production")
+	api.add("web", "prd", "cfg-other", map[string]string{})
+	state := readState(t, home)
+	rec := proxy.CleanupEntry{ConfigID: "cfg-web-prd", WorkplaceSlug: "wp-1", Project: "web", Config: "prd", TokenSlug: slug, TokenFile: proxy.CleanupTokenPath(slug)}
+	if err := proxy.WriteFileAtomic(rec.TokenFile, []byte(token+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	state.Cleanup = append(state.Cleanup, rec)
+	if err := proxy.SaveState(state); err != nil {
+		t.Fatal(err)
+	}
+	api.add("api", "stg", "cfg-api-stg", map[string]string{})
+	if run := addConfig(t, home, apiURL, "api", "stg"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if state := readState(t, home); len(state.Cleanup) != 0 {
+		t.Fatalf("cleanup after the retry = %+v", state.Cleanup)
+	}
+	if _, err := os.Stat(rec.TokenFile); !os.IsNotExist(err) {
+		t.Fatalf("the token copy is still there: %v", err)
+	}
+}

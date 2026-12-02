@@ -123,11 +123,20 @@ func (l proxyLogin) revokeUnused(rec proxy.CleanupEntry, byToken bool) error {
 		// reads the names it has now, so a rename in Doppler does not stop the revoke.
 		project, config := rec.Project, rec.Config
 		if token, err := os.ReadFile(rec.TokenFile); rec.TokenFile != "" && err == nil {
-			if info, ok := currentNames(host, verifyTLS, token, rec.ConfigID); ok {
+			info, err := currentNames(host, verifyTLS, token, rec.ConfigID)
+			if errors.Is(err, errTokenGone) {
+				// The copy is the token the record's slug names, and Doppler no longer
+				// accepts it, so it is revoked already.
+				return nil
+			}
+			if err == nil {
 				project, config = info.Project, info.Name
 			}
 		}
 		if apiErr := http.DeleteConfigServiceToken(host, verifyTLS, l.options.Token.Value, project, config, rec.TokenSlug, ""); !apiErr.IsNil() {
+			if l.tokenGone(apiErr, rec, project, config) {
+				return nil
+			}
 			return fmt.Errorf("%s: %w", apiErr.Message, apiErr.Unwrap())
 		}
 		return nil
@@ -145,10 +154,31 @@ func (l proxyLogin) revokeUnused(rec proxy.CleanupEntry, byToken bool) error {
 	return nil
 }
 
+// tokenGone reports whether a failed slug delete of a record with no usable token copy
+// means the token no longer exists, as when an earlier revoke succeeded and the save
+// that drops its record did not. Doppler answers 400 when the named config has no token
+// with that slug, which is also its answer for a token of another config, so it counts
+// only when project and config still name the record's config. A config that no longer
+// exists gets a 404, which never counts.
+func (l proxyLogin) tokenGone(apiErr http.Error, rec proxy.CleanupEntry, project, config string) bool {
+	if apiErr.Code != 400 || rec.ConfigID == "" {
+		return false
+	}
+	info, infoErr := http.GetConfig(l.options.APIHost.Value, utils.GetBool(l.options.VerifyTLS.Value, true), l.options.Token.Value, project, config)
+	return infoErr.IsNil() && info.Slug == rec.ConfigID
+}
+
+// errTokenGone is Doppler's 401 for a token it does not accept, which it gives only
+// for a token that does not exist or has expired.
+var errTokenGone = errors.New("Doppler no longer accepts the token")
+
 // configOfToken is the config a service token reads, under the names it has in Doppler
 // now. A service token can read only its own config, so no name is sent.
 func configOfToken(host string, verifyTLS bool, token string) (models.ConfigInfo, error) {
 	info, apiErr := http.GetConfig(host, verifyTLS, token, "", "")
+	if apiErr.Code == 401 {
+		return models.ConfigInfo{}, errTokenGone
+	}
 	if !apiErr.IsNil() {
 		return models.ConfigInfo{}, fmt.Errorf("%s: %w", apiErr.Message, apiErr.Unwrap())
 	}
@@ -159,16 +189,20 @@ func configOfToken(host string, verifyTLS bool, token string) (models.ConfigInfo
 }
 
 // currentNames is configID as Doppler names it now, read with token, a service token
-// of that config. ok is false when the token cannot read it or reads another config.
-func currentNames(host string, verifyTLS bool, token []byte, configID string) (models.ConfigInfo, bool) {
+// of that config. It fails when the token cannot read it or reads another config, and
+// with errTokenGone when Doppler no longer accepts the token.
+func currentNames(host string, verifyTLS bool, token []byte, configID string) (models.ConfigInfo, error) {
 	if len(token) == 0 {
-		return models.ConfigInfo{}, false
+		return models.ConfigInfo{}, errors.New("no token")
 	}
 	info, err := configOfToken(host, verifyTLS, strings.TrimSpace(string(token)))
-	if err != nil || info.Slug != configID {
-		return models.ConfigInfo{}, false
+	if err != nil {
+		return models.ConfigInfo{}, err
 	}
-	return info, true
+	if info.Slug != configID {
+		return models.ConfigInfo{}, fmt.Errorf("the token reads config %s and not %s", info.Slug, configID)
+	}
+	return info, nil
 }
 
 // retryCleanup revokes the cleanup records of the login's workplace, and with byToken
@@ -518,7 +552,7 @@ config from your login's workplace can be rotated.`,
 		// The stored names are the ones the config had when it was added, and another
 		// config may have them now. The config's own token reads the names it has now.
 		project, config := entry.Project, entry.Config
-		if info, ok := currentNames(host, verifyTLS, held.token, entry.ID); ok {
+		if info, err := currentNames(host, verifyTLS, held.token, entry.ID); err == nil {
 			project, config = info.Project, info.Name
 		}
 		hostname, _ := os.Hostname()

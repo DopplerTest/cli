@@ -203,13 +203,20 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"messages": []string{"try again"}, "success": false})
 			return
 		}
-		// A token this API minted is deleted under the names its config has now.
+		// A token this API minted is deleted under the names its config has now, once.
+		// Like Doppler, a config that is not found gets a 404, and a slug the named
+		// config does not have gets a 400.
 		slug := fmt.Sprint(body["slug"])
 		c, ok := f.configs[q.Get("project")+"/"+q.Get("config")]
-		if slices.Contains(f.minted, slug) && (!ok || (slug != "tok-"+c.id && !strings.HasPrefix(slug, "tok-"+c.id+"-"))) {
-			w.WriteHeader(http.StatusNotFound)
-			writeJSON(w, map[string]any{"messages": []string{"Could not find requested service token"}, "success": false})
-			return
+		if slices.Contains(f.minted, slug) {
+			if !ok {
+				writeAPIError(w, http.StatusNotFound, "Could not find requested config '"+q.Get("config")+"'")
+				return
+			}
+			if !slices.Contains(c.slugs, slug) || slices.Contains(f.revoked, slug) {
+				writeAPIError(w, http.StatusBadRequest, "Invalid service token.")
+				return
+			}
 		}
 		f.revoked = append(f.revoked, fmt.Sprint(body["slug"]))
 		writeJSON(w, map[string]any{"success": true})
