@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -605,17 +606,22 @@ func TestProxyEnvFormatUnsetsTheTokenTheRunLeavesOut(t *testing.T) {
 	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
 		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
 	}
-	readState(t, home)
-	// With no token file the config's links get no DOPPLER_TOKEN placeholder.
-	if err := os.Remove(proxy.ConfigTokenPath("cfg-web-dev")); err != nil {
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	envPath := proxy.LinkEnvPath(readState(t, home).Links[0].ID)
+	var env []byte
+	waitUntil(t, "the link's env file", func() bool {
+		env, _ = os.ReadFile(envPath)
+		return strings.Contains(string(env), "\nDOPPLER_TOKEN=")
+	})
+	// The proxy leaves DOPPLER_TOKEN out of the env file of a link whose service token
+	// it cannot read. Without that token the config is not served at all, so the line
+	// is taken out here instead.
+	lines := slices.DeleteFunc(strings.SplitAfter(string(env), "\n"), func(line string) bool {
+		return strings.HasPrefix(line, "DOPPLER_TOKEN=")
+	})
+	if err := proxy.WriteFileAtomic(envPath, []byte(strings.Join(lines, ""))); err != nil {
 		t.Fatal(err)
 	}
-	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
-	link := readState(t, home).Links[0]
-	waitUntil(t, "the link's env file", func() bool {
-		_, err := os.Stat(proxy.LinkEnvPath(link.ID))
-		return err == nil
-	})
 	login := "DOPPLER_TOKEN=dp.ct.users-login"
 	printed := runCLIIn(t, home, home, []string{login}, "proxy", "env")
 	if printed.code != 0 || !strings.Contains(printed.stdout, "unset DOPPLER_TOKEN\n") {

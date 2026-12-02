@@ -21,6 +21,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
 )
@@ -91,6 +92,77 @@ func TestProxyUseReachesARunningProxyWithoutARestart(t *testing.T) {
 	})
 	if placeholderOf(t, devEnv, "GITHUB_TOKEN") != placeholderOf(t, prdEnv, "GITHUB_TOKEN") {
 		t.Fatalf("GITHUB_TOKEN's placeholder changed:\n%s\n%s", devEnv, prdEnv)
+	}
+}
+
+// proxy env run right after proxy use prints the placeholders of the config the link
+// moved to, even while the proxy is still loading it.
+func TestProxyEnvWaitsForTheConfigProxyUseMovedTo(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd", "PRD_ONLY": "x"})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	envPath := proxy.LinkEnvPath(readState(t, home).Links[0].ID)
+	waitUntil(t, "the dev env file", func() bool {
+		devEnv, _ := os.ReadFile(envPath)
+		return strings.Contains(string(devEnv), "GITHUB_TOKEN=")
+	})
+	// Each read of secrets now takes a second, so the proxy loads prd after proxy use
+	// returns.
+	api.mu.Lock()
+	api.audit = func(path, _ string) {
+		if path == "/v3/configs/config/secrets" {
+			time.Sleep(time.Second)
+		}
+	}
+	api.mu.Unlock()
+
+	if run := runCLI(t, home, "proxy", "use", "web/prd"); run.code != 0 {
+		t.Fatalf("use exited %d: %s", run.code, run.stderr)
+	}
+	run := runCLI(t, home, "proxy", "env", "--format", "env")
+	if run.code != 0 || !strings.Contains(run.stdout, "PRD_ONLY=") {
+		t.Fatalf("env exited %d, want prd's placeholders:\n%s%s", run.code, run.stdout, run.stderr)
+	}
+}
+
+// proxy env stops at once, with a message, for a config the proxy does not serve.
+func TestProxyEnvRefusesAConfigTheProxyDoesNotServe(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd"})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	envPath := proxy.LinkEnvPath(readState(t, home).Links[0].ID)
+	waitUntil(t, "the dev env file", func() bool {
+		devEnv, _ := os.ReadFile(envPath)
+		return strings.Contains(string(devEnv), "GITHUB_TOKEN=")
+	})
+	t.Setenv("HOME", home)
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath("cfg-web-prd"), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	if run := runCLI(t, home, "proxy", "use", "web/prd"); run.code != 0 {
+		t.Fatalf("use exited %d: %s", run.code, run.stderr)
+	}
+	began := time.Now()
+	run := runCLI(t, home, "proxy", "env", "--format", "env")
+	if run.code == 0 || !strings.Contains(run.stderr, "The proxy is not serving web/prd") {
+		t.Fatalf("env exited %d: %s%s", run.code, run.stdout, run.stderr)
+	}
+	if waited := time.Since(began); waited >= newLinkWait {
+		t.Fatalf("env waited %s for a config the proxy reported not served", waited)
 	}
 }
 
