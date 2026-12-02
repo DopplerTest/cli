@@ -120,3 +120,19 @@ func TestHintProgramNamesTheCLITheWayItCanBeRun(t *testing.T) {
 		})
 	}
 }
+
+// A word is left unquoted only where sh, bash and zsh all read it as it is.
+func TestShellWordQuotesAWordZshExpands(t *testing.T) {
+	for word, want := range map[string]string{
+		"web/dev":     "web/dev",
+		"a=b":         "a=b",
+		"=ls":         "'=ls'",
+		"it's":        `'it'\''s'`,
+		"$(echo ran)": "'$(echo ran)'",
+		"two words":   "'two words'",
+	} {
+		if got := shellWord(word); got != want {
+			t.Errorf("shellWord(%q) = %s, want %s", word, got, want)
+		}
+	}
+}
