@@ -98,6 +98,9 @@ func TestStreamEventsFollowsThroughARotation(t *testing.T) {
 	if err := os.Rename(EventsPath(), EventsPath()+".0"); err != nil {
 		t.Fatal(err)
 	}
+	// A writer that held the file before the rotation adds a line to it after the
+	// reader has polled the moved file a few times, before the new file appears.
+	time.Sleep(50 * time.Millisecond)
 	appendTo(EventsPath()+".0", eventJSON("r_b", 3, "injected")+"\n")
 	appendTo(EventsPath(), eventJSON("r_c", 1, "proxy_started")+"\n")
 	waitFor(t, "the lines after the rotation", func() bool { return strings.Count(out.String(), "\n") == 4 })
