@@ -38,12 +38,29 @@ import (
 //go:embed notes.md
 var agentNotesTemplate string
 
-const bindingsPlaceholder = "{{bindings}}"
+const (
+	bindingsPlaceholder = "{{bindings}}"
+	upgradesPlaceholder = "{{upgrades}}"
+)
 
-// RenderAgentNotes fills the template's one slot, the allowed destination for each
-// bound secret in name order, from the agent's resolved proxy config.
-func RenderAgentNotes(cfg *ProxyConfig) string {
-	return strings.Replace(agentNotesTemplate, bindingsPlaceholder, renderBindings(cfg), 1)
+// What the notes say about a WebSocket or other upgraded connection, by the
+// protocol_upgrades setting in proxy.yaml.
+const (
+	upgradesRefused = "A WebSocket or other upgraded connection is refused. Say which service needs it."
+	upgradesAllowed = "A WebSocket or other upgraded connection is allowed, and a placeholder works in " +
+		"the request that opens it. In a message sent over it after that, a placeholder is not replaced."
+)
+
+// RenderAgentNotes fills the template's slots: the allowed destination for each bound
+// secret in name order, from the agent's resolved proxy config, and what happens to an
+// upgraded connection, which allowUpgrades says proxy.yaml allows.
+func RenderAgentNotes(cfg *ProxyConfig, allowUpgrades bool) string {
+	upgrades := upgradesRefused
+	if allowUpgrades {
+		upgrades = upgradesAllowed
+	}
+	notes := strings.Replace(agentNotesTemplate, bindingsPlaceholder, renderBindings(cfg), 1)
+	return strings.Replace(notes, upgradesPlaceholder, upgrades, 1)
 }
 
 func renderBindings(cfg *ProxyConfig) string {

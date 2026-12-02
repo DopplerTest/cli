@@ -35,15 +35,21 @@ import (
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
-// upstreamCAEnv names a PEM file the test engine trusts for upstream TLS, so the proxy
-// reaches a local HTTPS server without that server's certificate in a keychain.
+// upstreamCAEnv names a PEM file the proxy trusts for upstream TLS, so it reaches a
+// local HTTPS server without that server's certificate in a keychain.
 const upstreamCAEnv = "PROXY_E2E_UPSTREAM_CA"
 
-// The test binary is also the CLI the tests run, so this engine exists only there.
+// The test binary is also the CLI the tests run, so a proxy it starts with
+// upstreamCAEnv set trusts that file for upstream TLS, and only then. Every other
+// setting is passed on as proxy start gives it.
 func init() {
-	proxy.Register("e2e-upstream", func(opts proxy.Options) (proxy.Engine, error) {
+	newProxyServer = func(opts proxy.Options) (proxy.Server, error) {
+		caPath := os.Getenv(upstreamCAEnv)
+		if caPath == "" {
+			return proxy.NewServer(opts)
+		}
 		pool := x509.NewCertPool()
-		if data, err := os.ReadFile(os.Getenv(upstreamCAEnv)); err == nil {
+		if data, err := os.ReadFile(caPath); err == nil {
 			pool.AppendCertsFromPEM(data)
 		}
 		return agentproxy.New(agentproxy.Config{
@@ -52,12 +58,13 @@ func init() {
 			Policy:             opts.Policy,
 			DataDir:            opts.DataDir,
 			LogWriter:          opts.LogWriter,
+			UpstreamProxy:      opts.UpstreamProxy,
 			AllowPrivateEgress: opts.AllowPrivateEgress,
 			Events:             opts.Events,
 			RunID:              opts.RunID,
 			UpstreamTLS:        &tls.Config{RootCAs: pool},
 		})
-	})
+	}
 }
 
 // echoServer is an HTTPS server that records the Authorization header of each request.
@@ -113,7 +120,7 @@ func TestProxyEndToEnd(t *testing.T) {
 			t.Fatalf("configs add web/%s exited %d: %s", config, run.code, run.stderr)
 		}
 	}
-	startProxy(t, home, freeAddress(t), "--engine", "e2e-upstream", "--allow-private-egress", "--api-host", apiServer.URL)
+	startProxy(t, home, freeAddress(t), "--allow-private-egress", "--api-host", apiServer.URL)
 	link := readState(t, home).Links[0]
 	envPath := proxy.LinkEnvPath(link.ID)
 	waitUntil(t, "the web/dev env file", func() bool {
@@ -188,7 +195,7 @@ func TestProxyEndToEndWithTwoLinkedDirectories(t *testing.T) {
 			t.Fatalf("configs add web/%s exited %d: %s", config, run.code, run.stderr)
 		}
 	}
-	startProxy(t, home, freeAddress(t), "--engine", "e2e-upstream", "--allow-private-egress", "--api-host", apiServer.URL)
+	startProxy(t, home, freeAddress(t), "--allow-private-egress", "--api-host", apiServer.URL)
 	devDir, prdDir := linkedDir(t, "dev-site"), linkedDir(t, "prd-site")
 	devLink := linkJSON(t, home, "proxy", "link", "web/dev", "--dir", devDir)
 	prdLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", prdDir)
@@ -263,7 +270,7 @@ func dopplerBehindProxy(t *testing.T, secrets map[string]string) (*fakeDoppler, 
 	if run := addConfig(t, home, server.URL, "web", "dev", "--no-verify-tls"); run.code != 0 {
 		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
 	}
-	startProxy(t, home, freeAddress(t), "--engine", "e2e-upstream", "--allow-private-egress", "--api-host", server.URL, "--no-verify-tls")
+	startProxy(t, home, freeAddress(t), "--allow-private-egress", "--api-host", server.URL, "--no-verify-tls")
 	link := readState(t, home).Links[0]
 	waitUntil(t, "the link's env file", func() bool {
 		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))

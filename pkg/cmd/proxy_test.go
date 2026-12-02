@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -32,16 +33,39 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
+	"github.com/spf13/pflag"
 )
 
 // A plain proxy start accepts connections from this machine only. A wider bind has to
-// be asked for with --address or listen_address.
+// be asked for with --address or listen_address. The flag has no default of its own,
+// so its help names one default, listen_address.
 func TestProxyStartListensOnLoopbackByDefault(t *testing.T) {
-	if got := proxyStartCmd.Flags().Lookup("address").DefValue; got != "127.0.0.1:14322" {
-		t.Fatalf("--address default = %q, want 127.0.0.1:14322", got)
+	if got := proxyStartCmd.Flags().Lookup("address").DefValue; got != "" {
+		t.Fatalf("--address default = %q, want none, so listen_address is the default", got)
 	}
 	if proxy.DefaultListenAddress != "127.0.0.1:14322" {
 		t.Fatalf("proxy.yaml's default listen address = %q", proxy.DefaultListenAddress)
+	}
+}
+
+// proxy start has these flags, with this help, and no other. The proxy library is the
+// only proxy there is, so there is no engine to choose.
+func TestProxyStartFlagHelp(t *testing.T) {
+	want := map[string]string{
+		"address":              "address the proxy listens on (default listen_address in proxy.yaml)",
+		"log-file":             "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)",
+		"passthrough":          "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml",
+		"upstream-proxy":       "chain the proxy's own outbound connections through another HTTP proxy, such as http://127.0.0.1:3128",
+		"allow-private-egress": "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)",
+	}
+	got := map[string]string{}
+	proxyStartCmd.LocalNonPersistentFlags().VisitAll(func(f *pflag.Flag) {
+		if f.Name != "help" {
+			got[f.Name] = f.Usage
+		}
+	})
+	if !maps.Equal(got, want) {
+		t.Errorf("proxy start's flags = %q, want %q", got, want)
 	}
 }
 
@@ -365,5 +389,67 @@ func TestProxyEventsPrintsTheRunningProxysEvents(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev["run"] != info.Run {
 			t.Errorf("proxy events printed %q, want only run %s", line, info.Run)
 		}
+	}
+}
+
+// A config whose policy file does not load is left out at start with a
+// config_not_added event, which is what the app reads, and its link still connects.
+func TestProxyStartReportsAConfigItLeavesOut(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	t.Setenv("HOME", home)
+	entry := readState(t, home).Configs[0]
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath(entry.ID), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	address := freeAddress(t)
+	startProxy(t, home, address, "--api-host", server.URL)
+	info, _, err := proxy.ReadLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notAdded map[string]any
+	waitUntil(t, "config_not_added in events.jsonl", func() bool {
+		data, _ := os.ReadFile(proxy.EventsPath())
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var ev map[string]any
+			if json.Unmarshal([]byte(line), &ev) == nil && ev["run"] == info.Run && ev["type"] == "config_not_added" {
+				notAdded = ev
+				return true
+			}
+		}
+		return false
+	})
+	if notAdded["config"] != entry.ID || notAdded["label"] != "web/dev" ||
+		!strings.Contains(fmt.Sprint(notAdded["reason"]), proxy.ConfigPolicyPath(entry.ID)) {
+		t.Fatalf("config_not_added = %v, want web/dev with a reason that names its policy file", notAdded)
+	}
+	if status := connectStatus(t, address, readState(t, home).Links[0].Token); status != http.StatusOK {
+		t.Fatalf("the left-out config's link got %d on CONNECT", status)
+	}
+}
+
+// proxy start syncs the binding stubs of each config it serves, so a secret added in
+// Doppler since configs add gets a stub to set a host on.
+func TestProxyStartSyncsTheBindingStubs(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	api.setSecret("web", "dev", "STRIPE_KEY", "sk_real")
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	t.Setenv("HOME", home)
+	policy, err := os.ReadFile(proxy.ConfigPolicyPath(readState(t, home).Configs[0].ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(policy), "STRIPE_KEY") {
+		t.Fatalf("the policy file has no stub for STRIPE_KEY:\n%s", policy)
 	}
 }

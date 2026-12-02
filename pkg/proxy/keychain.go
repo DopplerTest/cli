@@ -53,7 +53,7 @@ type CATrust struct {
 //
 // The CA is trusted under two policies, ssl for TLS and basic for a plain check of a
 // chain. With no policy named it would be a root for every use, code signing included,
-// while its private key lies in the agent's data directory.
+// while its private key lies in the proxy's data directory.
 func (k Keychain) TrustCA(caPath string, trust CATrust) (bool, error) {
 	if k.GOOS != "darwin" || !trust.OnTerminal || trust.Disabled {
 		return false, nil

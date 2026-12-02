@@ -52,8 +52,8 @@ type RotatingLog struct {
 }
 
 // OpenProxyLog opens the proxy's log at path and marks where this run begins. The
-// file holds earlier runs, and a run's first lines vary with what the engine logs
-// while it starts.
+// file holds earlier runs, and a run's first lines vary with what the proxy library
+// logs while it starts.
 func OpenProxyLog(path string) (*RotatingLog, error) {
 	l, err := OpenRotatingLog(path, logMaxBytes, logKeep)
 	if err != nil {

@@ -28,7 +28,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -94,12 +93,6 @@ var proxyStartCmd = &cobra.Command{
 takes a change to the links or to a config's policy while it runs.`,
 	Args: cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
-		engineName, _ := cmd.Flags().GetString("engine")
-		factory, ok := proxy.Get(engineName)
-		if !ok {
-			utils.HandleError(fmt.Errorf("unknown proxy engine %q (available: %s)", engineName, strings.Join(proxy.Names(), ", ")))
-		}
-
 		lock, err := proxy.AcquireLock()
 		var running *proxy.AlreadyRunningError
 		if errors.As(err, &running) {
@@ -154,6 +147,12 @@ takes a change to the links or to a config's policy while it runs.`,
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
+		events, eventsLog, err := proxy.OpenEventSink(run, logOut)
+		if err != nil {
+			utils.HandleError(err, "unable to open the proxy's events file")
+		}
+		defer eventsLog.Close()
+
 		flagPassthrough, _ := cmd.Flags().GetStringSlice("passthrough")
 		upstreamProxy, _ := cmd.Flags().GetString("upstream-proxy")
 		allowPrivateEgress, _ := cmd.Flags().GetBool("allow-private-egress")
@@ -161,37 +160,19 @@ takes a change to the links or to a config's policy while it runs.`,
 			Base:             configuration.LocalConfig(cmd),
 			ExtraPassthrough: flagPassthrough,
 			Logf:             logger.Printf,
+			Events:           events,
 		}
 
 		// Take the watcher's baseline before the first load, so a change saved while
 		// the proxy starts is not missed.
 		watcher := proxy.NewFilesWatcher(proxy.ServedFiles)
 
-		// Each config's names are listed at the same time, so a slow API delays the start
-		// by one listing, not one for each config.
-		var syncs sync.WaitGroup
-		for _, entry := range proxy.ServedConfigs(state) {
-			syncs.Add(1)
-			go func() {
-				defer syncs.Done()
-				added, removed, err := builder.SyncStubs(ctx, entry)
-				if err != nil {
-					logger.Printf("agent-proxy: unable to list the secrets of %s: %v", entry.Label(), err)
-				}
-				if len(added) > 0 {
-					logger.Printf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
-				}
-				if len(removed) > 0 {
-					logger.Printf("agent-proxy: removed stale binding stubs for %s: %s", entry.Label(), strings.Join(removed, ", "))
-				}
-			}()
-		}
-		syncs.Wait()
+		builder.SyncServedStubs(ctx, proxy.ServedConfigs(state))
 		policy, err := builder.Build()
 		var fileErrs proxy.PolicyFileErrors
 		if errors.As(err, &fileErrs) {
 			for _, fileErr := range fileErrs {
-				logger.Printf("agent-proxy: %v", fileErr)
+				builder.ReportNotAdded(fileErr)
 			}
 		} else if err != nil {
 			utils.HandleError(err, "unable to load the proxy state")
@@ -200,13 +181,7 @@ takes a change to the links or to a config's policy while it runs.`,
 			logger.Printf("agent-proxy: no config has been added, so every connection is refused. Run: %s proxy configs add -p <project> -c <config>", hintProgram(cmd))
 		}
 
-		events, eventsLog, err := proxy.OpenEventSink(run, logOut)
-		if err != nil {
-			utils.HandleError(err, "unable to open the proxy's events file")
-		}
-		defer eventsLog.Close()
-
-		engine, err := factory(proxy.Options{
+		server, err := newProxyServer(proxy.Options{
 			ListenAddr:         address,
 			MaskKey:            maskKey,
 			Policy:             policy,
@@ -221,7 +196,7 @@ takes a change to the links or to a config's policy while it runs.`,
 			utils.HandleError(err)
 		}
 
-		if reloader, ok := engine.(proxy.Reloader); ok {
+		if reloader, ok := server.(proxy.Reloader); ok {
 			reload := proxy.ReloadOnChange(reloader, builder, policy, logger.Printf)
 			reported := address
 			go watcher.Watch(ctx, configCheckInterval, func() {
@@ -249,9 +224,9 @@ takes a change to the links or to a config's policy while it runs.`,
 		if label := proxy.LabelOf(policy); label != "" {
 			utils.Log(fmt.Sprintf("Serving %s", label))
 		}
-		utils.Log(fmt.Sprintf("Starting proxy engine %q on %s (press Ctrl-C to stop)", engineName, address))
+		utils.Log(fmt.Sprintf("Starting the proxy on %s (press Ctrl-C to stop)", address))
 		utils.Log(fmt.Sprintf("Logs: %s", logPath))
-		if err := engine.Start(ctx); err != nil {
+		if err := server.Start(ctx); err != nil {
 			utils.HandleError(err)
 		}
 	},
@@ -382,15 +357,20 @@ func isLoopbackAddress(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// newProxyServer builds the proxy that proxy start runs. It is a variable for the
+// end-to-end tests only, which replace it to trust a local upstream's certificate. A
+// replacement can weaken how the proxy checks upstream TLS, so it must keep every
+// setting of the options it is given.
+var newProxyServer = proxy.NewServer
+
 // configCheckInterval is how often a running proxy looks for a saved change.
 const configCheckInterval = 250 * time.Millisecond
 
 func init() {
-	proxyStartCmd.Flags().String("engine", "masked-hash", "proxy engine to run")
-	proxyStartCmd.Flags().String("address", "127.0.0.1:14322", "address the proxy listens on (default listen_address in proxy.yaml)")
+	proxyStartCmd.Flags().String("address", "", "address the proxy listens on (default listen_address in proxy.yaml)")
 	proxyStartCmd.Flags().String("log-file", "", "write proxy logs to this file (default ~/.doppler/proxy/proxy.log)")
 	proxyStartCmd.Flags().StringSlice("passthrough", nil, "extra hostnames to blind-tunnel, added to the passthrough list in proxy.yaml")
-	proxyStartCmd.Flags().String("upstream-proxy", "", "chain the proxy's own outbound connections through another HTTP proxy (e.g. http://127.0.0.1:3128 in a devcontainer)")
+	proxyStartCmd.Flags().String("upstream-proxy", "", "chain the proxy's own outbound connections through another HTTP proxy, such as http://127.0.0.1:3128")
 	proxyStartCmd.Flags().Bool("allow-private-egress", false, "let the proxy connect to loopback and private-network addresses (local development against a local upstream only)")
 
 	proxyCmd.AddCommand(proxyBindingsCmd)

@@ -65,10 +65,8 @@ allowed yet, and they are being asked about it now, so wait for them and try onc
 more when they say so. Or the user declined it. Then tell the user which secret and
 which host you need and what for, and stop.
 
-Two more cases come up. A WebSocket or other upgraded connection is refused unless
-the user has allowed it for this agent. Say which service needs it. And a placeholder
-works with git only over HTTPS: use HTTPS remotes, and give git the token for that
-one command, for example
+Two more cases come up. {{upgrades}} And a placeholder works with git only over
+HTTPS: use HTTPS remotes, and give git the token for that one command, for example
 `git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f' push`.
 `GITHUB_TOKEN` there is whichever variable holds the token. The empty helper comes
 first so that git does not read from, or save into, a credential store the user has

@@ -12,8 +12,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DopplerHQ/cli/pkg/models"
 	agentproxy "github.com/DopplerTest/agent-proxy"
@@ -120,5 +122,98 @@ func TestSourceForConfigFailsALoadWithAnEmptyTokenFile(t *testing.T) {
 	}
 	if _, err := SourceForConfig(entry, models.ScopedOptions{}).List(context.Background()); err == nil {
 		t.Fatal("List() with an empty token file succeeded")
+	}
+}
+
+// A secret whose name cannot be an environment variable is left out of the config.
+// That is said once for each name, not on every load, with a secret_skipped event
+// that names the config, by the names Doppler gives it now, and the cause.
+func TestASecretWithAnInvalidNameIsReportedOnce(t *testing.T) {
+	useTempHome(t)
+	api := &fakeSecretsAPI{secrets: map[string]string{"GITHUB_TOKEN": "ghp_real", "BAD-NAME": "x", "DOPPLER_PROJECT": "shop", "DOPPLER_CONFIG": "dev"}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	entry := testConfig("cfg-1", "web", "dev")
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	events := &eventRecorder{}
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}, Events: events}
+	src := b.source(entry)
+	for i := 0; i < 2; i++ {
+		if _, err := src.inner.List(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	skipped := events.of("secret_skipped")
+	if len(skipped) != 1 {
+		t.Fatalf("secret_skipped events = %+v, want one for BAD-NAME", skipped)
+	}
+	if ev := skipped[0]; ev.Config != "cfg-1" || ev.Label != "shop/dev" || ev.Secret != "BAD-NAME" || !strings.Contains(ev.Reason, "not a valid environment variable name") {
+		t.Fatalf("secret_skipped = %+v", ev)
+	}
+
+	api.mu.Lock()
+	api.secrets["ALSO.BAD"] = "y"
+	api.mu.Unlock()
+	if _, err := src.inner.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if skipped := events.of("secret_skipped"); len(skipped) != 2 || skipped[1].Secret != "ALSO.BAD" {
+		t.Fatalf("after a new invalid name, secret_skipped events = %+v", skipped)
+	}
+}
+
+// The proxy library bounds a read of the secrets with its context, so an API that
+// does not answer cannot hold a refresh, and the requests waiting on it, for the
+// minute and more of the HTTP client's own timeouts and retries.
+func TestSourceForConfigStopsAReadWhenItsContextEnds(t *testing.T) {
+	useTempHome(t)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		case <-time.After(3 * time.Second):
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "secrets": map[string]any{}})
+	}))
+	defer server.Close()
+	defer close(release)
+	entry := ConfigEntry{ID: "cfg-1"}
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	src := SourceForConfig(entry, models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := src.List(ctx)
+	if elapsed := time.Since(start); err == nil || elapsed > 2*time.Second {
+		t.Fatalf("List() returned %v after %s, want an error soon after the context ends", err, elapsed)
+	}
+}
+
+// An API that keeps asking the client to retry cannot hold a read past its context
+// either: the wait between attempts ends with the context.
+func TestSourceForConfigStopsRetryingWhenItsContextEnds(t *testing.T) {
+	useTempHome(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+	entry := ConfigEntry{ID: "cfg-1"}
+	if err := WriteFileAtomic(ConfigTokenPath(entry.ID), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	src := SourceForConfig(entry, models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := src.List(ctx)
+	if elapsed := time.Since(start); err == nil || elapsed > 450*time.Millisecond {
+		t.Fatalf("List() returned %v after %s, want an error soon after the context ends", err, elapsed)
 	}
 }

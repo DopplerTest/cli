@@ -32,7 +32,7 @@ import (
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
-// Reloader is an engine that can take a change of policy while it runs. Restarting
+// Reloader is a proxy that can take a change of policy while it runs. Restarting
 // the proxy instead would drop the first-use bindings and brokered tokens it holds.
 type Reloader interface {
 	Reload(agentproxy.Policy) error
@@ -46,8 +46,11 @@ type PolicyBuilder struct {
 	Base models.ScopedOptions
 	// ExtraPassthrough are the --passthrough hosts, added to proxy.yaml's.
 	ExtraPassthrough []string
-	// Logf reports a config that is left out, and the policy keys that are ignored.
+	// Logf reports what has no event, such as a policy key that is ignored.
 	Logf func(string, ...any)
+	// Events receives a config_not_added event for each config left out, and a
+	// secret_skipped event for each secret name that cannot be served.
+	Events agentproxy.EventSink
 
 	mu      sync.Mutex
 	sources map[string]*servedSource
@@ -98,9 +101,16 @@ func (e PolicyFileErrors) Unwrap() []error {
 // kept, and the error is a PolicyFileErrors that names each such config. Any other
 // error means no policy.
 func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
+	policy, _, err := b.build()
+	return policy, err
+}
+
+// build is Build, and also returns the configs the policy is built for, as the one
+// read of proxy.yaml it built from has them.
+func (b *PolicyBuilder) build() (agentproxy.Policy, []ConfigEntry, error) {
 	state, err := LoadState()
 	if err != nil {
-		return agentproxy.Policy{}, err
+		return agentproxy.Policy{}, nil, err
 	}
 	policy := agentproxy.Policy{
 		PassthroughHosts:      mergeHostLists(state.Passthrough, b.ExtraPassthrough),
@@ -108,7 +118,7 @@ func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
 	}
 	for _, link := range state.Links {
 		if err := os.MkdirAll(LinkDir(link.ID), 0o700); err != nil {
-			return agentproxy.Policy{}, err
+			return agentproxy.Policy{}, nil, err
 		}
 		policy.Links = append(policy.Links, agentproxy.Link{ID: link.ID, Token: link.Token, ConfigID: link.Config, EnvPath: LinkEnvPath(link.ID)})
 	}
@@ -131,9 +141,9 @@ func (b *PolicyBuilder) Build() (agentproxy.Policy, error) {
 		policy.Configs = append(policy.Configs, set)
 	}
 	if len(fileErrs) > 0 {
-		return policy, fileErrs
+		return policy, served, fileErrs
 	}
-	return policy, nil
+	return policy, served, nil
 }
 
 // configSet is what the proxy serves for entry, built from its policy file.
@@ -198,7 +208,8 @@ func (b *PolicyBuilder) source(entry ConfigEntry) *servedSource {
 	if s, ok := b.sources[entry.ID]; ok {
 		return s
 	}
-	inner := SourceForConfig(entry, b.Base)
+	var inner *dopplerSource
+	inner = sourceForConfig(entry, b.Base, func(names []string) { b.reportInvalidNames(entry, inner, names) })
 	s := &servedSource{
 		RefreshingSource: agentproxy.NewRefreshingSource(inner, agentproxy.RefreshOptions{Logf: b.Logf}),
 		inner:            inner,
@@ -263,9 +274,48 @@ func (b *PolicyBuilder) SyncStubs(ctx context.Context, entry ConfigEntry) (added
 	src := b.source(entry)
 	names, err := src.List(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &stubSyncError{step: "list the secrets of", err: err}
 	}
 	return syncStubNames(entry, names, src.inner)
+}
+
+// stubSyncError is a sync of binding stubs that failed at one step, which step names
+// for a log line, as in "unable to <step> web/dev". Its text is the error alone.
+type stubSyncError struct {
+	step string
+	err  error
+}
+
+func (e *stubSyncError) Error() string { return e.err.Error() }
+func (e *stubSyncError) Unwrap() error { return e.err }
+
+// SyncServedStubs syncs the binding stubs of each config in entries, as a config
+// first served does, and logs what changed. The configs are listed at the same time,
+// so a slow API delays the caller by one listing, not one for each config.
+func (b *PolicyBuilder) SyncServedStubs(ctx context.Context, entries []ConfigEntry) {
+	var syncs sync.WaitGroup
+	for _, entry := range entries {
+		syncs.Add(1)
+		go func() {
+			defer syncs.Done()
+			added, removed, err := b.SyncStubs(ctx, entry)
+			if err != nil {
+				step := "sync the binding stubs of"
+				var failed *stubSyncError
+				if errors.As(err, &failed) {
+					step = failed.step
+				}
+				b.logf("agent-proxy: unable to %s %s: %v", step, entry.Label(), err)
+			}
+			if len(added) > 0 {
+				b.logf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
+			}
+			if len(removed) > 0 {
+				b.logf("agent-proxy: removed stale binding stubs for %s: %s", entry.Label(), strings.Join(removed, ", "))
+			}
+		}()
+	}
+	syncs.Wait()
 }
 
 // SyncBindingStubs lists entry's secret names once with src, adds a binding stub for
@@ -293,12 +343,14 @@ func syncStubNames(entry ConfigEntry, names []string, src ConfigSource) (added, 
 			return nil
 		}
 		state, err := LoadState()
-		if err != nil {
-			return err
+		if err == nil {
+			if c, ok := state.FindConfig(entry.ID); ok {
+				c.Project, c.Config = project, config
+				err = SaveState(state)
+			}
 		}
-		if c, ok := state.FindConfig(entry.ID); ok {
-			c.Project, c.Config = project, config
-			return SaveState(state)
+		if err != nil {
+			return &stubSyncError{step: fmt.Sprintf("record in %s the names Doppler reports for", StatePath()), err: err}
 		}
 		return nil
 	})
@@ -332,6 +384,41 @@ func ServedFiles() []string {
 func (b *PolicyBuilder) logf(format string, args ...any) {
 	if b.Logf != nil {
 		b.Logf(format, args...)
+	}
+}
+
+// ReportNotAdded says that the config of err is left out of the policy, with a
+// config_not_added event, which the app reads, and which the log shows as a line.
+func (b *PolicyBuilder) ReportNotAdded(err *PolicyFileError) {
+	b.emit(agentproxy.Event{Type: eventConfigNotAdded, Config: err.Config.ID, Label: err.Config.Label(), Reason: err.Err.Error()})
+}
+
+// reportServedAsBefore says that the config of err keeps the policy it is served with,
+// because its policy file no longer loads. The event is refresh_failed, the event
+// contract's one type for a config that keeps serving what it had.
+func (b *PolicyBuilder) reportServedAsBefore(err *PolicyFileError) {
+	reason := fmt.Sprintf("%v. Its policy is served as before until the file loads", err.Err)
+	b.emit(agentproxy.Event{Type: eventRefreshFailed, Config: err.Config.ID, Label: err.Config.Label(), Reason: reason})
+}
+
+// reportInvalidNames emits secret_skipped for each name in names that entry's config
+// has not reported before, labelled with the names Doppler gave the config on the load
+// that left it out.
+func (b *PolicyBuilder) reportInvalidNames(entry ConfigEntry, src ConfigSource, names []string) {
+	label := entry.Label()
+	if project, config := src.Names(); project != "" && config != "" {
+		label = ConfigEntry{Project: project, Config: config}.Label()
+	}
+	for _, name := range names {
+		b.reportOnce("skipped:"+entry.ID+":"+name, "", func() {
+			b.emit(agentproxy.Event{Type: eventSecretSkipped, Config: entry.ID, Label: label, Secret: name, Reason: invalidNameReason})
+		})
+	}
+}
+
+func (b *PolicyBuilder) emit(ev agentproxy.Event) {
+	if b.Events != nil {
+		b.Events.Emit(ev)
 	}
 }
 
@@ -399,16 +486,21 @@ func (w *FilesWatcher) Watch(ctx context.Context, interval time.Duration, change
 
 // ReloadOnChange is what a running proxy does when a watched file changes: it builds
 // the policy again and hands it to r. initial is the policy the proxy started with.
+// Each config that a reload serves for the first time, such as one a link has just
+// moved to, then has its binding stubs and names synced, as proxy start does for the
+// configs it serves. The sync runs after the reload, so a slow Doppler API never
+// holds the new policy back, and it covers exactly the configs that reload added, so
+// a save made while it runs is synced by the reload that serves it.
 //
 // A policy file that does not load leaves that config as the proxy serves it now, and
-// says why. A config the proxy does not serve yet, such as one a link has just moved
-// to, is left out, as proxy start does, so the link has no placeholders until the file
-// loads and never keeps the values of the config it left. Any other error leaves the
-// running policy as it is.
+// says why with a refresh_failed event. A config the proxy does not serve yet, such as
+// one a link has just moved to, is left out with a config_not_added event, as proxy
+// start does, so the link has no placeholders until the file loads and never keeps
+// the values of the config it left. Any other error leaves the running policy as it is.
 func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, logf func(string, ...any)) func() {
 	running := initial
 	return func() {
-		policy, err := b.Build()
+		policy, served, err := b.build()
 		var fileErrs PolicyFileErrors
 		if err != nil && !errors.As(err, &fileErrs) {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
@@ -417,16 +509,27 @@ func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, log
 		for _, fileErr := range fileErrs {
 			if set, ok := configSetOf(running, fileErr.Config.ID); ok {
 				policy.Configs = append(policy.Configs, set)
-				logf("agent-proxy: %v. It is served as before until the file loads", fileErr)
+				b.reportServedAsBefore(fileErr)
 			} else {
-				logf("agent-proxy: %v. Its links are served with no config until the file loads", fileErr)
+				b.ReportNotAdded(fileErr)
 			}
 		}
 		if err := r.Reload(policy); err != nil {
 			logf("agent-proxy: the policy was not reloaded: %v", err)
 			return
 		}
+		var first []ConfigEntry
+		for _, entry := range served {
+			_, now := configSetOf(policy, entry.ID)
+			_, before := configSetOf(running, entry.ID)
+			if now && !before {
+				first = append(first, entry)
+			}
+		}
 		running = policy
+		if len(first) > 0 {
+			go b.SyncServedStubs(context.Background(), first)
+		}
 	}
 }
 
