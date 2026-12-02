@@ -77,7 +77,6 @@ func (s *dopplerSource) Names() (string, string) {
 	return s.project, s.name
 }
 
-// load fetches the config's secrets and replaces the snapshot.
 // dopplerMetadata are the names Doppler adds to every config to describe it. They are
 // labels, not credentials: masking them gave the agent useless placeholders, and their
 // values (a project slug, "dev") turn up in ordinary traffic, where guarding them
@@ -88,6 +87,7 @@ var dopplerMetadata = map[string]bool{
 	"DOPPLER_ENVIRONMENT": true,
 }
 
+// load fetches the config's secrets and replaces the snapshot.
 func (s *dopplerSource) load(ctx context.Context) (map[string]string, error) {
 	opts := s.config
 	if s.tokenPath != "" {
