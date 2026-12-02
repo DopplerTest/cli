@@ -686,3 +686,54 @@ func TestAConfigServedWhileASyncRunsIsSynced(t *testing.T) {
 		return served && hasStub("cfg-c", "C_KEY")
 	})
 }
+
+// A sync that fails after the secrets are listed, here on a policy file with no
+// bindings section, is logged as a failed sync, not as a failed listing.
+func TestAFailedStubSyncSaysWhatFailed(t *testing.T) {
+	twoConfigState(t)
+	api := &fakeSecretsAPI{secrets: map[string]string{"STRIPE_KEY": "sk_real"}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	if err := WriteFileAtomic(ConfigTokenPath("cfg-a"), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(ConfigPolicyPath("cfg-a"), []byte("unbound: deny\n")); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	b := &PolicyBuilder{
+		Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}},
+		Logf: func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+	}
+	b.SyncServedStubs(context.Background(), []ConfigEntry{testConfig("cfg-a", "web", "dev")})
+	if len(logged) != 1 || !strings.Contains(logged[0], "unable to sync the binding stubs of web/dev") || !strings.Contains(logged[0], "no bindings section") {
+		t.Fatalf("logged %q", logged)
+	}
+}
+
+// When the stubs are synced and only recording the names Doppler reports in proxy.yaml
+// fails, the log says the stubs were added and that the names were not recorded.
+func TestAStubSyncThatCannotRecordTheNamesSaysSo(t *testing.T) {
+	twoConfigState(t)
+	api := &fakeSecretsAPI{secrets: map[string]string{"STRIPE_KEY": "sk_real", "DOPPLER_PROJECT": "shop", "DOPPLER_CONFIG": "dev"}}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	if err := WriteFileAtomic(ConfigTokenPath("cfg-a"), []byte("dp.st.dev.abc\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(StatePath(), []byte("not: [valid\n")); err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	b := &PolicyBuilder{
+		Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}},
+		Logf: func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) },
+	}
+	b.SyncServedStubs(context.Background(), []ConfigEntry{testConfig("cfg-a", "web", "dev")})
+	joined := strings.Join(logged, "\n")
+	if !strings.Contains(joined, "added binding stubs for web/dev: STRIPE_KEY") ||
+		!strings.Contains(joined, "unable to record in "+StatePath()+" the names Doppler reports for web/dev") ||
+		strings.Contains(joined, "unable to sync the binding stubs") {
+		t.Fatalf("logged %q", logged)
+	}
+}

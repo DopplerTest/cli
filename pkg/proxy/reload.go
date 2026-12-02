@@ -274,10 +274,20 @@ func (b *PolicyBuilder) SyncStubs(ctx context.Context, entry ConfigEntry) (added
 	src := b.source(entry)
 	names, err := src.List(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, &stubSyncError{step: "list the secrets of", err: err}
 	}
 	return syncStubNames(entry, names, src.inner)
 }
+
+// stubSyncError is a sync of binding stubs that failed at one step, which step names
+// for a log line, as in "unable to <step> web/dev". Its text is the error alone.
+type stubSyncError struct {
+	step string
+	err  error
+}
+
+func (e *stubSyncError) Error() string { return e.err.Error() }
+func (e *stubSyncError) Unwrap() error { return e.err }
 
 // SyncServedStubs syncs the binding stubs of each config in entries, as a config
 // first served does, and logs what changed. The configs are listed at the same time,
@@ -290,7 +300,12 @@ func (b *PolicyBuilder) SyncServedStubs(ctx context.Context, entries []ConfigEnt
 			defer syncs.Done()
 			added, removed, err := b.SyncStubs(ctx, entry)
 			if err != nil {
-				b.logf("agent-proxy: unable to list the secrets of %s: %v", entry.Label(), err)
+				step := "sync the binding stubs of"
+				var failed *stubSyncError
+				if errors.As(err, &failed) {
+					step = failed.step
+				}
+				b.logf("agent-proxy: unable to %s %s: %v", step, entry.Label(), err)
 			}
 			if len(added) > 0 {
 				b.logf("agent-proxy: added binding stubs for %s: %s", entry.Label(), strings.Join(added, ", "))
@@ -328,12 +343,14 @@ func syncStubNames(entry ConfigEntry, names []string, src ConfigSource) (added, 
 			return nil
 		}
 		state, err := LoadState()
-		if err != nil {
-			return err
+		if err == nil {
+			if c, ok := state.FindConfig(entry.ID); ok {
+				c.Project, c.Config = project, config
+				err = SaveState(state)
+			}
 		}
-		if c, ok := state.FindConfig(entry.ID); ok {
-			c.Project, c.Config = project, config
-			return SaveState(state)
+		if err != nil {
+			return &stubSyncError{step: fmt.Sprintf("record in %s the names Doppler reports for", StatePath()), err: err}
 		}
 		return nil
 	})
