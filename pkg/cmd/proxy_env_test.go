@@ -252,7 +252,8 @@ func TestProxyEnvAddsTheDirectorysSetupConfig(t *testing.T) {
 
 // A project and config from the environment can change from one command to the next,
 // so they make no link: the global link is used when it has that config, and
-// otherwise proxy env says how to link the directory.
+// otherwise proxy env says how to link the directory. A config not added is not
+// added for them, so no service token is made for a command that refuses.
 func TestProxyEnvMakesNoLinkForAnEnvironmentSetup(t *testing.T) {
 	api, server := newFakeDoppler(t)
 	api.add("web", "dev", "cfg-web-dev", map[string]string{})
@@ -263,16 +264,64 @@ func TestProxyEnvMakesNoLinkForAnEnvironmentSetup(t *testing.T) {
 	}
 	dir := linkedDir(t, "site")
 	run := runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
-	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") {
+	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") ||
+		!strings.Contains(run.stderr, "proxy configs add -p web -c prd, then ") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") {
 		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != 1 {
+		t.Fatalf("%d service tokens were made, want only the one of web/dev", len(api.tokenRequests))
 	}
 	run = runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=dev"}, "proxy", "env")
 	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") || strings.Contains(run.stderr, "Linked") {
 		t.Fatalf("proxy env with the global link's config exited %d: %s", run.code, run.stderr)
 	}
 	state := readState(t, home)
-	if _, ok := state.FindConfig("cfg-web-prd"); !ok || len(state.Links) != 1 {
-		t.Fatalf("configs = %+v, links = %+v, want web/prd added and only the global link", state.Configs, state.Links)
+	if _, ok := state.FindConfig("cfg-web-prd"); ok || len(state.Links) != 1 {
+		t.Fatalf("configs = %+v, links = %+v, want only web/dev and the global link", state.Configs, state.Links)
+	}
+
+	// Once added, the config is refused with the link step alone.
+	if run := addConfig(t, home, server.URL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, dir, []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "Run: ") || !strings.Contains(run.stderr, "proxy link web/prd, or pass --global") || strings.Contains(run.stderr, "configs add") {
+		t.Fatalf("proxy env for an added config exited %d: %s", run.code, run.stderr)
+	}
+}
+
+// With no config added, the one step is to add it, which also makes the global link.
+func TestProxyEnvForAnEnvironmentSetupWithNoConfigAdded(t *testing.T) {
+	home := t.TempDir()
+	run := runCLIIn(t, home, linkedDir(t, "site"), []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=prd"}, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "web/prd comes from the environment") || !strings.HasSuffix(strings.TrimSpace(run.stderr), "proxy configs add -p web -c prd") {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+}
+
+// A config renamed in Doppler since it was added is found by its ID when the
+// environment names it by its new name, with a read and no add.
+func TestProxyEnvFindsAConfigRenamedInDopplerFromTheEnvironment(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	api.add("web", "development", "cfg-web-dev", map[string]string{})
+	dir := linkedDir(t, "site")
+	renamed := []string{"DOPPLER_PROJECT=web", "DOPPLER_CONFIG=development"}
+	run := runCLIIn(t, home, dir, renamed, "proxy", "env", "--token", "dp.ct.login", "--api-host", server.URL)
+	if run.code != 1 || !strings.Contains(run.stderr, "Proxy not running") {
+		t.Fatalf("proxy env exited %d, want the global link: %s", run.code, run.stderr)
+	}
+	if len(api.tokenRequests) != 1 || len(readState(t, home).Configs) != 1 {
+		t.Fatalf("%d service tokens were made, configs = %+v", len(api.tokenRequests), readState(t, home).Configs)
+	}
+	// With no login to read it, it is refused.
+	run = runCLIIn(t, home, dir, renamed, "proxy", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "web/development comes from the environment") {
+		t.Fatalf("proxy env with no login exited %d: %s", run.code, run.stderr)
 	}
 }
 

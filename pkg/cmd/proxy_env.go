@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/DopplerHQ/cli/pkg/configuration"
+	"github.com/DopplerHQ/cli/pkg/http"
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
@@ -299,9 +300,33 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 		if err != nil && !errors.Is(err, proxy.ErrConfigNotAdded) {
 			utils.HandleError(err)
 		}
+		if !setUp {
+			// A project and config from the environment, a flag or a setup of the whole
+			// machine can change from one command to the next, so they make no link, and
+			// a config they name is not added for them.
+			if err != nil && len(state.Configs) > 0 {
+				scoped, err = findRenamedConfig(state, localConfig)
+			}
+			if err == nil && hasGlobal && global.Config == scoped.ID {
+				return found(global)
+			}
+			label := project + "/" + config
+			addStep := fmt.Sprintf("%s proxy configs add -p %s -c %s", hintProgram(cmd), shellWord(project), shellWord(config))
+			run := addStep
+			if len(state.Configs) > 0 {
+				if err == nil {
+					label = scoped.Label()
+					run = ""
+				} else {
+					run += ", then "
+				}
+				run += fmt.Sprintf("%s proxy link %s, or pass --global", hintProgram(cmd), shellWord(label))
+			}
+			utils.HandleError(fmt.Errorf("%s comes from the environment, a flag or a setup of the whole machine, not from a doppler setup of this directory, so no link is made for it. Run: %s", label, run))
+		}
 		if err != nil {
 			requireProxyLogin(cmd).retryCleanup(false)
-			added, entry, err := addProxyConfig(localConfig, "")
+			_, entry, err := addProxyConfig(localConfig, "")
 			// A config renamed in Doppler is still added under its old name.
 			var already *configAddedError
 			switch {
@@ -311,27 +336,38 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 				utils.HandleError(err, fmt.Sprintf("unable to add %s/%s to the proxy", project, config))
 			default:
 				utils.LogWarning(fmt.Sprintf("Added %s to the proxy, for this directory's doppler setup", entry.Label()))
-				state, scoped = added, entry
-				global, hasGlobal = state.FindLink(state.GlobalLink)
+				scoped = entry
 			}
 		}
-		if setUp {
-			linked, link := linkSetupScope(*scoped, scopeDir, dir)
-			entry, _ := linked.FindConfig(link.Config)
-			return linked, link, entry
-		}
-		// A project and config from the environment, a flag or a setup of the whole
-		// machine can change from one command to the next, so they make no link.
-		if hasGlobal && global.Config == scoped.ID {
-			return found(global)
-		}
-		utils.HandleError(fmt.Errorf("%s comes from the environment, a flag or a setup of the whole machine, not from a doppler setup of this directory, so no link is made for it. Run: %s proxy link %s, or pass --global", scoped.Label(), hintProgram(cmd), scoped.Label()))
+		linked, link := linkSetupScope(*scoped, scopeDir, dir)
+		entry, _ := linked.FindConfig(link.Config)
+		return linked, link, entry
 	}
 
 	if !hasGlobal {
 		return state, nil, nil
 	}
 	return found(global)
+}
+
+// findRenamedConfig finds the added config that the project and config of localConfig
+// name in Doppler now, for a config renamed since it was added. It reads the config
+// with the user's login and adds nothing. It returns ErrConfigNotAdded when there is
+// no login, the read fails, or no added config has that ID.
+func findRenamedConfig(state *proxy.ProxyState, localConfig models.ScopedOptions) (*proxy.ConfigEntry, error) {
+	login := localConfig.Token.Value
+	if login == "" {
+		return nil, proxy.ErrConfigNotAdded
+	}
+	info, apiErr := http.GetConfig(localConfig.APIHost.Value, utils.GetBool(localConfig.VerifyTLS.Value, true), login, localConfig.EnclaveProject.Value, localConfig.EnclaveConfig.Value)
+	if !apiErr.IsNil() || info.Slug == "" {
+		return nil, proxy.ErrConfigNotAdded
+	}
+	entry, ok := state.FindConfig(info.Slug)
+	if !ok {
+		return nil, proxy.ErrConfigNotAdded
+	}
+	return entry, nil
 }
 
 // warnSetupDiffers says so when the project and config this directory is set up for
