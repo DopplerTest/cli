@@ -18,9 +18,12 @@ package cmd
 import (
 	"io/fs"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DopplerHQ/cli/pkg/proxy"
@@ -197,6 +200,65 @@ func TestInsideAProxyRunEnvAndRunServeOnlyTheRunsLink(t *testing.T) {
 	if got := len(readState(t, home).Links); got != linksBefore {
 		t.Errorf("%d links after, %d before", got, linksBefore)
 	}
+}
+
+// Inside a proxy run the CLI sends the DOPPLER_TOKEN of its environment and no other:
+// not the user's saved login, and not a token given by flag.
+func TestInsideAProxyRunTheCLISendsOnlyTheEnvironmentsToken(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		sent = append(sent, r.Header.Get("Authorization"))
+		mu.Unlock()
+		writeJSON(w, map[string]any{"workplace": map[string]any{"name": "Acme", "slug": "wp-1"}, "type": "personal"})
+	}))
+	t.Cleanup(server.Close)
+	takeSent := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		taken := sent
+		sent = nil
+		return taken
+	}
+	home := t.TempDir()
+	saved := "scoped:\n  /:\n    token: dp.ct.saved-login\n    api-host: " + server.URL + "\n"
+	if err := os.MkdirAll(filepath.Join(home, ".doppler"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".doppler", ".doppler.yaml"), []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mark := proxyRunMarkEnv + "=lnk_test"
+
+	// Outside a run, me sends the saved login.
+	if run := runCLIIn(t, home, home, nil, "me"); run.code != 0 || !equalStrings(takeSent(), "Bearer dp.ct.saved-login") {
+		t.Fatalf("me outside a run: exit %d, stderr %q", run.code, run.stderr)
+	}
+	if run := runCLIIn(t, home, home, []string{mark, "DOPPLER_TOKEN=dp.st.given"}, "me"); run.code != 0 || !equalStrings(takeSent(), "Bearer dp.st.given") {
+		t.Errorf("me with the environment's token: exit %d, stderr %q", run.code, run.stderr)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{"no DOPPLER_TOKEN, so the saved login", []string{mark}, []string{"me"}},
+		{"a token by flag", []string{mark, "DOPPLER_TOKEN=dp.st.given"}, []string{"me", "--token", "dp.ct.other"}},
+		{"--no-read-env", []string{mark, "DOPPLER_TOKEN=dp.st.given"}, []string{"me", "--no-read-env"}},
+	} {
+		run := runCLIIn(t, home, home, tc.env, tc.args...)
+		if run.code != 1 || !strings.Contains(run.stderr, "Inside a proxy run, the CLI sends no Doppler token but the DOPPLER_TOKEN of its environment. Run `") {
+			t.Errorf("%s: exit %d, stderr %q, want the refusal", tc.name, run.code, run.stderr)
+		}
+		if got := takeSent(); len(got) > 0 {
+			t.Errorf("%s: sent %q", tc.name, got)
+		}
+	}
+}
+
+func equalStrings(got []string, want ...string) bool {
+	return strings.Join(got, "\n") == strings.Join(want, "\n")
 }
 
 // filesUnder maps each file under root to its content.

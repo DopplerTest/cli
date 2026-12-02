@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/DopplerHQ/cli/pkg/http"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	"github.com/spf13/cobra"
 )
@@ -28,8 +29,9 @@ import (
 // proxyRunMarkEnv marks the environment proxy run gives a command, and the one proxy
 // env prints, with the ID of the link it is for. A tool started that way runs as the
 // user, so it could run this CLI to go around the proxy. Under the mark the CLI refuses
-// the commands that change the proxy, move the tool to another link, or change the
-// user's login.
+// to: it sends no Doppler token but the environment's DOPPLER_TOKEN, so not the user's
+// saved login, and it refuses the commands that change the proxy, move the tool to
+// another link, or change the user's login.
 //
 // The mark is an environment variable, and a tool can remove it. It stops a tool that
 // reaches for the CLI after the proxy refuses a request. It is not a boundary: nothing
@@ -56,7 +58,9 @@ func proxyRunLink() string {
 }
 
 // refuseInsideProxyRun stops cmd when this CLI runs inside a proxy run and cmd is one
-// it refuses there.
+// it refuses there. Otherwise it makes every request to Doppler refuse a token other
+// than the environment's DOPPLER_TOKEN, since a command that falls back to the saved
+// login, or is given another token, would send the user's own credentials.
 func refuseInsideProxyRun(cmd *cobra.Command) {
 	if proxyRunLink() == "" {
 		return
@@ -69,12 +73,26 @@ func refuseInsideProxyRun(cmd *cobra.Command) {
 	if (isProxy && !slices.Contains(proxyCommandsInsideRun, proxyCommand)) || changesLogin {
 		utils.HandleError(notInsideProxyRun(hintCommand(cmd)))
 	}
+	if noReadEnv, _ := cmd.Flags().GetBool("no-read-env"); noReadEnv {
+		utils.HandleError(onlyTheEnvironmentsToken(cmd))
+	}
+	given := os.Getenv("DOPPLER_TOKEN")
+	http.CheckToken = func(token string) error {
+		if given != "" && token == given {
+			return nil
+		}
+		return onlyTheEnvironmentsToken(cmd)
+	}
 }
 
 // notInsideProxyRun is the refusal of command, as the user would run it. A person whose
 // shell was set up with proxy env gets it too, so it says where the command does run.
 func notInsideProxyRun(command string) error {
 	return fmt.Errorf("`%s` is not available inside a proxy run. Run it in your own terminal, one that was not set up with proxy env, or use the Doppler Agent Proxy app", command)
+}
+
+func onlyTheEnvironmentsToken(cmd *cobra.Command) error {
+	return fmt.Errorf("Inside a proxy run, the CLI sends no Doppler token but the DOPPLER_TOKEN of its environment. Run `%s` in your own terminal, one that was not set up with proxy env", hintCommand(cmd))
 }
 
 // hintCommand is how a hint names cmd for the user to run, see hintProgram.

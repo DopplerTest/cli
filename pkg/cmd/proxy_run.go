@@ -36,9 +36,10 @@ link's token, the CA files, and the link's placeholders. Your own DOPPLER_TOKEN 
 never passed on. In its place the command gets a placeholder for the config's
 read-only service token, which the proxy exchanges only toward the Doppler API, or
 the config's own secret named DOPPLER_TOKEN when it has one. DOPPLER_PROXY_LINK names
-the link, and inside the command the CLI refuses the commands that change the proxy,
-the link or the login. On macOS, when run from a terminal, the proxy's CA is added to
-the login keychain on the first run unless --no-ca-trust is given.`,
+the link. Inside the command, the CLI sends no Doppler token but that DOPPLER_TOKEN,
+and refuses the commands that change the proxy, the link or the login. On macOS,
+when run from a terminal, the proxy's CA is added to the login keychain on the first
+run unless --no-ca-trust is given.`,
 	Example: "doppler proxy run -- claude",
 	Args:    cobra.MinimumNArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
