@@ -46,8 +46,10 @@ type PolicyBuilder struct {
 	Base models.ScopedOptions
 	// ExtraPassthrough are the --passthrough hosts, added to proxy.yaml's.
 	ExtraPassthrough []string
-	// Logf reports a config that is left out, and the policy keys that are ignored.
+	// Logf reports what has no event, such as a policy key that is ignored.
 	Logf func(string, ...any)
+	// Events receives a config_not_added event for each config left out.
+	Events agentproxy.EventSink
 
 	mu      sync.Mutex
 	sources map[string]*servedSource
@@ -335,6 +337,26 @@ func (b *PolicyBuilder) logf(format string, args ...any) {
 	}
 }
 
+// ReportNotAdded says that the config of err is left out of the policy, with a
+// config_not_added event, which the app reads, and which the log shows as a line.
+func (b *PolicyBuilder) ReportNotAdded(err *PolicyFileError) {
+	b.emit(agentproxy.Event{Type: eventConfigNotAdded, Config: err.Config.ID, Label: err.Config.Label(), Reason: err.Err.Error()})
+}
+
+// reportServedAsBefore says that the config of err keeps the policy it is served with,
+// because its policy file no longer loads. The event is refresh_failed, the event
+// contract's one type for a config that keeps serving what it had.
+func (b *PolicyBuilder) reportServedAsBefore(err *PolicyFileError) {
+	reason := fmt.Sprintf("%v. Its policy is served as before until the file loads", err.Err)
+	b.emit(agentproxy.Event{Type: eventRefreshFailed, Config: err.Config.ID, Label: err.Config.Label(), Reason: reason})
+}
+
+func (b *PolicyBuilder) emit(ev agentproxy.Event) {
+	if b.Events != nil {
+		b.Events.Emit(ev)
+	}
+}
+
 // FilesWatcher notices when one of a set of files changes, so a running proxy takes
 // what was saved without a restart.
 type FilesWatcher struct {
@@ -401,10 +423,10 @@ func (w *FilesWatcher) Watch(ctx context.Context, interval time.Duration, change
 // the policy again and hands it to r. initial is the policy the proxy started with.
 //
 // A policy file that does not load leaves that config as the proxy serves it now, and
-// says why. A config the proxy does not serve yet, such as one a link has just moved
-// to, is left out, as proxy start does, so the link has no placeholders until the file
-// loads and never keeps the values of the config it left. Any other error leaves the
-// running policy as it is.
+// says why with a refresh_failed event. A config the proxy does not serve yet, such as one a link has just moved
+// to, is left out with a config_not_added event, as proxy start does, so the link has
+// no placeholders until the file loads and never keeps the values of the config it
+// left. Any other error leaves the running policy as it is.
 func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, logf func(string, ...any)) func() {
 	running := initial
 	return func() {
@@ -417,9 +439,9 @@ func ReloadOnChange(r Reloader, b *PolicyBuilder, initial agentproxy.Policy, log
 		for _, fileErr := range fileErrs {
 			if set, ok := configSetOf(running, fileErr.Config.ID); ok {
 				policy.Configs = append(policy.Configs, set)
-				logf("agent-proxy: %v. It is served as before until the file loads", fileErr)
+				b.reportServedAsBefore(fileErr)
 			} else {
-				logf("agent-proxy: %v. Its links are served with no config until the file loads", fileErr)
+				b.ReportNotAdded(fileErr)
 			}
 		}
 		if err := r.Reload(policy); err != nil {

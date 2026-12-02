@@ -389,3 +389,44 @@ func TestProxyEventsPrintsTheRunningProxysEvents(t *testing.T) {
 		}
 	}
 }
+
+// A config whose policy file does not load is left out at start with a
+// config_not_added event, which is what the app reads, and its link still connects.
+func TestProxyStartReportsAConfigItLeavesOut(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	t.Setenv("HOME", home)
+	entry := readState(t, home).Configs[0]
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath(entry.ID), []byte("bindngs: {}\n")); err != nil {
+		t.Fatal(err)
+	}
+	address := freeAddress(t)
+	startProxy(t, home, address, "--api-host", server.URL)
+	info, _, err := proxy.ReadLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notAdded map[string]any
+	waitUntil(t, "config_not_added in events.jsonl", func() bool {
+		data, _ := os.ReadFile(proxy.EventsPath())
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var ev map[string]any
+			if json.Unmarshal([]byte(line), &ev) == nil && ev["run"] == info.Run && ev["type"] == "config_not_added" {
+				notAdded = ev
+				return true
+			}
+		}
+		return false
+	})
+	if notAdded["config"] != entry.ID || notAdded["label"] != "web/dev" ||
+		!strings.Contains(fmt.Sprint(notAdded["reason"]), proxy.ConfigPolicyPath(entry.ID)) {
+		t.Fatalf("config_not_added = %v, want web/dev with a reason that names its policy file", notAdded)
+	}
+	if status := connectStatus(t, address, readState(t, home).Links[0].Token); status != http.StatusOK {
+		t.Fatalf("the left-out config's link got %d on CONNECT", status)
+	}
+}

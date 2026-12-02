@@ -19,7 +19,7 @@ package proxy
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -218,7 +218,12 @@ func (f *fakeReloader) last() agentproxy.Policy {
 // starts from.
 func watchState(t *testing.T, r Reloader, logf func(string, ...any)) agentproxy.Policy {
 	t.Helper()
-	b := &PolicyBuilder{}
+	return watchWith(t, r, &PolicyBuilder{}, logf)
+}
+
+// watchWith is watchState with b building each policy.
+func watchWith(t *testing.T, r Reloader, b *PolicyBuilder, logf func(string, ...any)) agentproxy.Policy {
+	t.Helper()
 	w := NewFilesWatcher(ServedFiles)
 	initial, err := b.Build()
 	if err != nil {
@@ -228,6 +233,31 @@ func watchState(t *testing.T, r Reloader, logf func(string, ...any)) agentproxy.
 	t.Cleanup(cancel)
 	go w.Watch(ctx, 5*time.Millisecond, ReloadOnChange(r, b, initial, logf), func(string) {})
 	return initial
+}
+
+// eventRecorder is an event sink that keeps every event.
+type eventRecorder struct {
+	mu     sync.Mutex
+	events []agentproxy.Event
+}
+
+func (r *eventRecorder) Emit(ev agentproxy.Event) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, ev)
+}
+
+// of returns the events of type typ, in order.
+func (r *eventRecorder) of(typ string) []agentproxy.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []agentproxy.Event
+	for _, ev := range r.events {
+		if ev.Type == typ {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -258,17 +288,13 @@ func TestSavingTheStateReloadsThePolicy(t *testing.T) {
 }
 
 // A policy file that does not load leaves its config served as before, and the rest
-// of the change still reaches the proxy.
+// of the change still reaches the proxy. A refresh_failed event, which the app reads,
+// says why.
 func TestABadPolicyFileLeavesItsConfigAsItIsServed(t *testing.T) {
 	s := twoConfigState(t)
 	r := &fakeReloader{}
-	var mu sync.Mutex
-	var logged []string
-	initial := watchState(t, r, func(format string, args ...any) {
-		mu.Lock()
-		logged = append(logged, fmt.Sprintf(format, args...))
-		mu.Unlock()
-	})
+	events := &eventRecorder{}
+	initial := watchWith(t, r, &PolicyBuilder{Events: events}, t.Logf)
 	if err := WriteFileAtomic(ConfigPolicyPath("cfg-a"), []byte("bindings:\n  GH:\n    - host: api.github.com\n      path: [/x]\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -289,12 +315,13 @@ func TestABadPolicyFileLeavesItsConfigAsItIsServed(t *testing.T) {
 	if _, ok := configSetOf(p, "cfg-b"); !ok {
 		t.Fatalf("configs = %+v, want cfg-b, which the new link uses", p.Configs)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if !slices.ContainsFunc(logged, func(line string) bool {
-		return strings.Contains(line, "cfg-a") && strings.Contains(line, "served as before")
-	}) {
-		t.Fatalf("logged %q", logged)
+	failed := events.of("refresh_failed")
+	if len(failed) == 0 || failed[0].Config != "cfg-a" || failed[0].Label != "web/dev" ||
+		!strings.Contains(failed[0].Reason, ConfigPolicyPath("cfg-a")) || !strings.Contains(failed[0].Reason, "served as before") {
+		t.Fatalf("refresh_failed events = %+v, want one for cfg-a that names its policy file", failed)
+	}
+	if notAdded := events.of("config_not_added"); len(notAdded) != 0 {
+		t.Fatalf("config_not_added events = %+v, want none for a config still served", notAdded)
 	}
 }
 
@@ -347,14 +374,16 @@ func TestBuildLogsTheIgnoredKeysOnce(t *testing.T) {
 }
 
 // A link moved to a config whose policy file does not load is served with no config,
-// so it never keeps the values of the config it left.
+// so it never keeps the values of the config it left. The config is reported with a
+// config_not_added event, which the app reads, on each reload until the file loads.
 func TestMovingTheLinkToAConfigThatDoesNotLoadServesNothing(t *testing.T) {
 	s := twoConfigState(t)
 	if err := WriteFileAtomic(ConfigPolicyPath("cfg-b"), []byte("bindngs: {}\n")); err != nil {
 		t.Fatal(err)
 	}
 	r := &fakeReloader{}
-	watchState(t, r, t.Logf)
+	events := &eventRecorder{}
+	watchWith(t, r, &PolicyBuilder{Events: events}, t.Logf)
 
 	s.Links[0].Config = "cfg-b"
 	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
@@ -364,6 +393,46 @@ func TestMovingTheLinkToAConfigThatDoesNotLoadServesNothing(t *testing.T) {
 	p := r.last()
 	if len(p.Configs) != 0 || len(p.Links) != 1 || p.Links[0].ConfigID != "cfg-b" {
 		t.Fatalf("reloaded policy = %+v, want the link on cfg-b and no config", p)
+	}
+	notAdded := events.of("config_not_added")
+	if len(notAdded) != 1 || notAdded[0].Config != "cfg-b" || notAdded[0].Label != "web/prd" ||
+		!strings.Contains(notAdded[0].Reason, ConfigPolicyPath("cfg-b")) {
+		t.Fatalf("config_not_added events = %+v, want one for cfg-b that names its policy file", notAdded)
+	}
+
+	s.Passthrough = append(s.Passthrough, "example.com")
+	if err := WithWriteLock(func() error { return SaveState(s) }); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a second reload", func() bool { return r.count() > 1 })
+	if n := len(events.of("config_not_added")); n != 2 {
+		t.Fatalf("after a second reload there are %d config_not_added events, want 2", n)
+	}
+}
+
+// A config whose service token cannot be read is not served. The proxy library says
+// so with config_not_added, as it does for any config whose secrets it cannot list.
+func TestAConfigWhoseTokenCannotBeReadIsReportedNotAdded(t *testing.T) {
+	twoConfigState(t)
+	events := &eventRecorder{}
+	policy, err := (&PolicyBuilder{Events: events}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := agentproxy.New(agentproxy.Config{
+		ListenAddr: "127.0.0.1:0",
+		MaskKey:    make([]byte, 32),
+		Policy:     policy,
+		DataDir:    t.TempDir(),
+		LogWriter:  io.Discard,
+		Events:     events,
+		RunID:      "r_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	notAdded := events.of("config_not_added")
+	if len(notAdded) != 1 || notAdded[0].Config != "cfg-a" || !strings.Contains(notAdded[0].Reason, "service token") {
+		t.Fatalf("config_not_added events = %+v, want one for cfg-a that names its service token", notAdded)
 	}
 }
 

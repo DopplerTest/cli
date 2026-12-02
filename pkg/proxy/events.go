@@ -24,8 +24,17 @@ import (
 	agentproxy "github.com/DopplerTest/agent-proxy"
 )
 
-// eventProxyStarted is the event the proxy library emits once it listens.
-const eventProxyStarted = "proxy_started"
+// The event types the CLI emits or reads, as the event contract names them.
+const (
+	// eventProxyStarted is the event the proxy library emits once it listens.
+	eventProxyStarted = "proxy_started"
+	// eventConfigNotAdded is a config the proxy cannot serve, such as one whose
+	// policy file does not load.
+	eventConfigNotAdded = "config_not_added"
+	// eventRefreshFailed is a config that keeps serving what it had, because what it
+	// would serve now cannot be loaded.
+	eventRefreshFailed = "refresh_failed"
+)
 
 // OpenEventSink opens events.jsonl, which keeps earlier runs and rotates by size, and
 // returns the sink a run reports its events to: one JSON line for each event there,

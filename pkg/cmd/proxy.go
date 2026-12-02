@@ -148,6 +148,12 @@ takes a change to the links or to a config's policy while it runs.`,
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
+		events, eventsLog, err := proxy.OpenEventSink(run, logOut)
+		if err != nil {
+			utils.HandleError(err, "unable to open the proxy's events file")
+		}
+		defer eventsLog.Close()
+
 		flagPassthrough, _ := cmd.Flags().GetStringSlice("passthrough")
 		upstreamProxy, _ := cmd.Flags().GetString("upstream-proxy")
 		allowPrivateEgress, _ := cmd.Flags().GetBool("allow-private-egress")
@@ -155,6 +161,7 @@ takes a change to the links or to a config's policy while it runs.`,
 			Base:             configuration.LocalConfig(cmd),
 			ExtraPassthrough: flagPassthrough,
 			Logf:             logger.Printf,
+			Events:           events,
 		}
 
 		// Take the watcher's baseline before the first load, so a change saved while
@@ -185,7 +192,7 @@ takes a change to the links or to a config's policy while it runs.`,
 		var fileErrs proxy.PolicyFileErrors
 		if errors.As(err, &fileErrs) {
 			for _, fileErr := range fileErrs {
-				logger.Printf("agent-proxy: %v", fileErr)
+				builder.ReportNotAdded(fileErr)
 			}
 		} else if err != nil {
 			utils.HandleError(err, "unable to load the proxy state")
@@ -193,12 +200,6 @@ takes a change to the links or to a config's policy while it runs.`,
 		if len(policy.Links) == 0 {
 			logger.Printf("agent-proxy: no config has been added, so every connection is refused. Run: %s proxy configs add -p <project> -c <config>", hintProgram(cmd))
 		}
-
-		events, eventsLog, err := proxy.OpenEventSink(run, logOut)
-		if err != nil {
-			utils.HandleError(err, "unable to open the proxy's events file")
-		}
-		defer eventsLog.Close()
 
 		server, err := newProxyServer(proxy.Options{
 			ListenAddr:         address,
