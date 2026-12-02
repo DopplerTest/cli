@@ -285,7 +285,9 @@ func TestProxyStartReadsTheConfigOnce(t *testing.T) {
 	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
 		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
 	}
+	api.mu.Lock()
 	before := len(api.secretRequests)
+	api.mu.Unlock()
 	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
 	link := readState(t, home).Links[0]
 	waitUntil(t, "the link's env file", func() bool {
