@@ -6,7 +6,9 @@
 #   scripts/build-preview.sh <version> [output directory, default dist/preview]
 #
 # The build turns off `doppler update` and the version check, since the app updates this
-# CLI with itself.
+# CLI with itself. It also names the CLI doppler-agent, so it can sit on the PATH beside
+# an official doppler without replacing it. Its help, completion scripts and hints use
+# that name. It still keeps its files in ~/.doppler and reads the DOPPLER_ variables.
 #
 # The archive names and the binary's name inside them are the ones the app's
 # src-tauri/prepare-cli.sh downloads and extracts. Change them together with that script.
@@ -14,7 +16,7 @@ set -eu
 
 version="${1:-}"
 out="${2:-dist/preview}"
-name="doppler"
+name="doppler-agent"
 
 fail() { printf 'build-preview: %s\n' "$*" >&2; exit 1; }
 
@@ -39,7 +41,7 @@ mkdir -p "$out"
 for arch in arm64 amd64; do
   mkdir -p "${tmp}/${arch}"
   CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath \
-    -ldflags "-s -w -X github.com/DopplerHQ/cli/pkg/version.ProgramVersion=v${version} -X github.com/DopplerHQ/cli/pkg/version.SelfUpdate=false" \
+    -ldflags "-s -w -X github.com/DopplerHQ/cli/pkg/version.ProgramVersion=v${version} -X github.com/DopplerHQ/cli/pkg/version.SelfUpdate=false -X github.com/DopplerHQ/cli/pkg/version.ProgramName=${name}" \
     -o "${tmp}/${arch}/${name}" .
   cp LICENSE "${tmp}/${arch}/LICENSE"
   tar -czf "${out}/${name}_${version}_macOS_${arch}.tar.gz" -C "${tmp}/${arch}" "$name" LICENSE

@@ -15,9 +15,9 @@
 #                     release-app workflow uses the same key.
 #
 # Publishes to:
-#   gs://doppler-proxy-beta/doppler/<version>/doppler_<version>_macOS_arm64.tar.gz
-#   gs://doppler-proxy-beta/doppler/<version>/doppler_<version>_macOS_amd64.tar.gz
-#   gs://doppler-proxy-beta/doppler/<version>/checksums.txt
+#   gs://doppler-proxy-beta/doppler-agent/<version>/doppler-agent_<version>_macOS_arm64.tar.gz
+#   gs://doppler-proxy-beta/doppler-agent/<version>/doppler-agent_<version>_macOS_amd64.tar.gz
+#   gs://doppler-proxy-beta/doppler-agent/<version>/checksums.txt
 #
 # These paths are the ones prepare-cli.sh reads, so they change together with that script.
 # The job summary prints the lines to put in the app's src-tauri/bundled-cli.conf.
@@ -83,8 +83,8 @@ jobs:
         run: |
           # This gives a clear message. The upload's precondition below is what keeps a
           # published file from being replaced, even when this listing fails.
-          if gcloud storage ls "gs://${BUCKET}/doppler/${VERSION}/" >/dev/null 2>&1; then
-            echo "doppler/${VERSION} already has files in the bucket. Run again with a new version." >&2
+          if gcloud storage ls "gs://${BUCKET}/doppler-agent/${VERSION}/" >/dev/null 2>&1; then
+            echo "doppler-agent/${VERSION} already has files in the bucket. Run again with a new version." >&2
             exit 1
           fi
 
@@ -96,20 +96,25 @@ jobs:
           mkdir "$RUNNER_TEMP/home"
           for arch in arm64 amd64; do
             mkdir "$RUNNER_TEMP/$arch"
-            tar -xzf "dist/doppler_${VERSION}_macOS_${arch}.tar.gz" -C "$RUNNER_TEMP/$arch" doppler
+            tar -xzf "dist/doppler-agent_${VERSION}_macOS_${arch}.tar.gz" -C "$RUNNER_TEMP/$arch" doppler-agent
           done
-          [ "$(lipo -archs "$RUNNER_TEMP/arm64/doppler")" = arm64 ]
-          [ "$(lipo -archs "$RUNNER_TEMP/amd64/doppler")" = x86_64 ]
+          [ "$(lipo -archs "$RUNNER_TEMP/arm64/doppler-agent")" = arm64 ]
+          [ "$(lipo -archs "$RUNNER_TEMP/amd64/doppler-agent")" = x86_64 ]
           # The runner is arm64, so only that binary runs here. The --version output shows
-          # the version was stamped in, and the missing update command shows SelfUpdate is off.
-          got="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler" --version)"
+          # the version was stamped in, the missing update command shows SelfUpdate is off,
+          # and the usage line shows the program name was set.
+          got="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler-agent" --version)"
           if [ "$got" != "v${VERSION}" ]; then
             echo "The build reports ${got}, not v${VERSION}." >&2
             exit 1
           fi
-          help="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler" --help)"
+          help="$(HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/arm64/doppler-agent" --help)"
           if printf '%s\n' "$help" | grep -Eq '^[[:space:]]+update[[:space:]]'; then
             echo "The build still lists the update command." >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$help" | grep -Eq '^[[:space:]]+doppler-agent \[command\]$'; then
+            echo "The help does not name the CLI doppler-agent." >&2
             exit 1
           fi
 
@@ -118,15 +123,15 @@ jobs:
           # The bucket uses uniform bucket-level access, so objects are public through the
           # bucket's own policy and take no per-object ACL. A generation of 0 makes the bucket
           # refuse an upload to a name that already exists.
-          for file in "doppler_${VERSION}_macOS_arm64.tar.gz" "doppler_${VERSION}_macOS_amd64.tar.gz" checksums.txt; do
-            gcloud storage cp "dist/${file}" "gs://${BUCKET}/doppler/${VERSION}/${file}" \
+          for file in "doppler-agent_${VERSION}_macOS_arm64.tar.gz" "doppler-agent_${VERSION}_macOS_amd64.tar.gz" checksums.txt; do
+            gcloud storage cp "dist/${file}" "gs://${BUCKET}/doppler-agent/${VERSION}/${file}" \
               --if-generation-match=0 --cache-control='public, max-age=300'
           done
 
       - name: Summarize
         run: |
           {
-            echo "Published doppler ${VERSION} from ${GITHUB_SHA}."
+            echo "Published doppler-agent ${VERSION} from ${GITHUB_SHA}."
             echo
             echo "To bundle it, set these lines in the app's src-tauri/bundled-cli.conf:"
             echo
