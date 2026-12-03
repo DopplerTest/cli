@@ -737,3 +737,56 @@ func TestAStubSyncThatCannotRecordTheNamesSaysSo(t *testing.T) {
 		t.Fatalf("logged %q", logged)
 	}
 }
+
+// A secrets_changed event that reports names added or removed upstream syncs that
+// config's binding stubs, on a goroutine of its own, so Emit returns while the sync
+// waits on the API. One that reports only new values syncs nothing.
+func TestSyncStubsOnChangeSyncsAConfigWhoseNamesChanged(t *testing.T) {
+	threeConfigState(t)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var tokens []string
+	api := &secretsByToken{secrets: map[string]map[string]string{"dp.st.b": {"B_KEY": "b"}, "dp.st.c": {"C_KEY": "c"}}}
+	api.hold = func(token string) {
+		mu.Lock()
+		tokens = append(tokens, token)
+		mu.Unlock()
+		<-release
+	}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	next := &eventRecorder{}
+	b := &PolicyBuilder{Base: models.ScopedOptions{APIHost: models.ScopedOption{Value: server.URL}}, Logf: func(string, ...any) {}}
+	sink := b.SyncStubsOnChange(ctx, next)
+
+	sink.Emit(agentproxy.Event{Type: eventSecretsChanged, Config: "cfg-c", Fields: map[string]string{"added": "", "removed": "", "values": "true"}})
+	sink.Emit(agentproxy.Event{Type: eventSecretsChanged, Config: "cfg-b", Fields: map[string]string{"added": "B_KEY", "removed": "", "values": "false"}})
+	waitFor(t, "a read of cfg-b's secrets", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Contains(tokens, "dp.st.b")
+	})
+	emitted := make(chan struct{})
+	go func() {
+		sink.Emit(agentproxy.Event{Type: eventSecretsChanged, Config: "cfg-b", Fields: map[string]string{"removed": "OLD_KEY"}})
+		close(emitted)
+	}()
+	select {
+	case <-emitted:
+	case <-time.After(time.Second):
+		t.Fatal("Emit waited for the stub sync")
+	}
+	close(release)
+	waitFor(t, "a stub for B_KEY in cfg-b's policy file", func() bool { return hasStub("cfg-b", "B_KEY") })
+	if got := len(next.of(eventSecretsChanged)); got != 3 {
+		t.Errorf("next got %d secrets_changed events, want 3", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.Contains(tokens, "dp.st.c") || hasStub("cfg-c", "C_KEY") {
+		t.Errorf("a change of values alone synced cfg-c: read with %q", tokens)
+	}
+}

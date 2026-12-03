@@ -140,10 +140,12 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 		utils.HandleError(fmt.Errorf("Proxy not running. Start it first: %s proxy start", hintProgram(cmd)))
 	}
 	data, err := readLinkEnv(*link)
-	if errors.Is(err, os.ErrNotExist) {
+	switch {
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, errLinkEnvOtherConfig):
 		utils.HandleError(fmt.Errorf("The proxy has not loaded %s yet. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
-	}
-	if err != nil {
+	case errors.Is(err, errConfigNotServed):
+		utils.HandleError(fmt.Errorf("The proxy is not serving %s. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
+	case err != nil:
 		utils.HandleError(err)
 	}
 	var entries []string
@@ -166,22 +168,47 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 	return proxyRun{link: *link, entry: *entry, caPath: caPath, entries: entries, policy: policy, proxyURL: proxyURL}
 }
 
-// newLinkWait is how long after a link is made proxy env and proxy run wait for its env
-// file, which a running proxy writes once it has taken the new link.
+// newLinkWait is how long proxy env and proxy run wait for a running proxy to write a
+// link's env file: after the link is made, or after proxy use moves it to another
+// config.
 const newLinkWait = 10 * time.Second
 
-// readLinkEnv reads the env file of link. For a link made in the last newLinkWait, a
-// missing file is waited for, so a link made by proxy link or by this command is used
-// at once.
+var (
+	// errLinkEnvOtherConfig is an env file the proxy still has for the config the link
+	// had before.
+	errLinkEnvOtherConfig = errors.New("the env file is for another config")
+	// errConfigNotServed is an env file for the link's config that the proxy wrote
+	// while it does not serve that config.
+	errConfigNotServed = errors.New("the proxy does not serve the config")
+)
+
+// readLinkEnv reads the env file of link once the proxy has written it for the link's
+// config. A missing file is waited for when the link was made in the last newLinkWait,
+// and a file for another config is waited for up to newLinkWait from now, so a link
+// made or moved by proxy link, proxy use or this command is used at once.
 func readLinkEnv(link proxy.LinkEntry) ([]byte, error) {
-	deadline := time.Now()
+	newLinkDeadline := time.Now()
 	if created, err := time.Parse(time.RFC3339, link.CreatedAt); err == nil {
-		deadline = created.Add(newLinkWait)
+		newLinkDeadline = created.Add(newLinkWait)
 	}
+	movedDeadline := time.Now().Add(newLinkWait)
+	path := proxy.LinkEnvPath(link.ID)
 	for {
-		data, err := os.ReadFile(proxy.LinkEnvPath(link.ID))
-		if !errors.Is(err, os.ErrNotExist) || time.Now().After(deadline) {
-			return data, err
+		config, served, err := agentproxy.ReadAgentEnvConfig(path)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if time.Now().After(newLinkDeadline) {
+				return nil, err
+			}
+		case err == nil && config == link.Config && !served:
+			return nil, errConfigNotServed
+		case err == nil && config == link.Config:
+			return os.ReadFile(path)
+		case time.Now().After(movedDeadline):
+			if err != nil {
+				return nil, err
+			}
+			return nil, errLinkEnvOtherConfig
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

@@ -370,3 +370,33 @@ func TestProxyRunGivesAConfigsOwnDopplerTokenSecret(t *testing.T) {
 		t.Fatalf("no binding_denied event for DOPPLER_TOKEN:\n%s", data)
 	}
 }
+
+// A tool under proxy run that sends the Doppler API a Doppler token of its own, such
+// as the login the CLI keeps, in place of the placeholder is refused by the proxy, and
+// the request never reaches the API.
+func TestProxyRefusesAnotherDopplerTokenAtTheAPI(t *testing.T) {
+	api, server, home := dopplerBehindProxy(t, map[string]string{"GITHUB_TOKEN": "ghp_dev_value"})
+	login := "dp.ct." + strings.Repeat("a1B2c3D4e5", 5)
+	run := runCLIIn(t, home, home, nil, "proxy", "run", "--no-ca-trust", "--", "sh", "-c",
+		`curl -sS --fail --noproxy "" -H "Authorization: Bearer $0" "$1/v3/configs/config/secrets?marker=login"`,
+		login, server.URL)
+	if run.code == 0 {
+		t.Fatalf("a request with another Doppler token went through: %s", run.stdout)
+	}
+	api.mu.Lock()
+	for _, req := range api.secretRequests {
+		if strings.Contains(req, "marker=login") {
+			t.Errorf("the API received the request: %q", req)
+		}
+	}
+	api.mu.Unlock()
+	t.Setenv("HOME", home)
+	data, _ := os.ReadFile(proxy.EventsPath())
+	var refused bool
+	for _, line := range strings.Split(string(data), "\n") {
+		refused = refused || strings.Contains(line, `"type":"refused"`) && strings.Contains(line, `"reason":"doppler_token"`)
+	}
+	if !refused {
+		t.Fatalf("no refused event with reason doppler_token:\n%s", data)
+	}
+}

@@ -189,7 +189,7 @@ takes a change to the links or to a config's policy while it runs.`,
 			LogWriter:          logOut,
 			UpstreamProxy:      upstreamProxy,
 			AllowPrivateEgress: allowPrivateEgress,
-			Events:             events,
+			Events:             builder.SyncStubsOnChange(ctx, events),
 			RunID:              run,
 		})
 		if err != nil {
