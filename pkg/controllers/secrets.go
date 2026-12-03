@@ -37,6 +37,7 @@ import (
 	"github.com/DopplerHQ/cli/pkg/http"
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/utils"
+	"github.com/DopplerHQ/cli/pkg/version"
 	"github.com/spf13/cobra"
 	"gopkg.in/gookit/color.v1"
 )
@@ -568,7 +569,7 @@ func readFallbackFile(path string, legacyPath string, passphrase string, silent 
 		msg = append(msg, "Ensure you are using the same scope that you used when creating the fallback file.")
 		msg = append(msg, "Alternatively, manually specify your configuration using the appropriate flags (e.g. --project).")
 		msg = append(msg, "")
-		msg = append(msg, "Run 'doppler run --help' for more info.")
+		msg = append(msg, fmt.Sprintf("Run '%s run --help' for more info.", version.ProgramName))
 		msg = append(msg, "")
 
 		utils.HandleError(err, "Unable to decrypt fallback file", strings.Join(msg, "\n"))
@@ -596,7 +597,7 @@ func WriteFailureMessage() []string {
 	msg = append(msg, "2. You can attempt to debug and fix the local error causing the write failure.")
 	msg = append(msg, "3. You can choose to ignore this error using the '--no-exit-on-write-failure' flag, but be forewarned that this is probably a really bad idea.")
 	msg = append(msg, "")
-	msg = append(msg, "Run 'doppler run --help' for more info.")
+	msg = append(msg, fmt.Sprintf("Run '%s run --help' for more info.", version.ProgramName))
 	msg = append(msg, "")
 
 	return msg

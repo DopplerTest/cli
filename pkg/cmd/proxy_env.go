@@ -34,6 +34,7 @@ import (
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
+	"github.com/DopplerHQ/cli/pkg/version"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 	"github.com/spf13/cobra"
 )
@@ -338,7 +339,7 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 				}
 				run += fmt.Sprintf("%s proxy link %s, or pass --global", hintProgram(cmd), shellWord(label))
 			}
-			utils.HandleError(fmt.Errorf("%s comes from the environment, a flag or a setup of the whole machine, not from a doppler setup of this directory, so no link is made for it. Run: %s", label, run))
+			utils.HandleError(fmt.Errorf("%s comes from the environment, a flag or a setup of the whole machine, not from a %s setup of this directory, so no link is made for it. Run: %s", label, version.ProgramName, run))
 		}
 		if err != nil {
 			requireProxyLogin(cmd).retryCleanup(false)
@@ -351,7 +352,7 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 			case err != nil:
 				utils.HandleError(err, fmt.Sprintf("unable to add %s/%s to the proxy", project, config))
 			default:
-				utils.LogWarning(fmt.Sprintf("Added %s to the proxy, for this directory's doppler setup", entry.Label()))
+				utils.LogWarning(fmt.Sprintf("Added %s to the proxy, for this directory's %s setup", entry.Label(), version.ProgramName))
 				scoped = entry
 			}
 		}
@@ -444,7 +445,7 @@ func linkSetupScope(entry proxy.ConfigEntry, scopeDir, dir string) (*proxy.Proxy
 		utils.HandleError(err, fmt.Sprintf("unable to link %s to %s", scopeDir, entry.Label()))
 	}
 	if made {
-		utils.LogWarning(fmt.Sprintf("Linked %s to %s, for its doppler setup", scopeDir, entry.Label()))
+		utils.LogWarning(fmt.Sprintf("Linked %s to %s, for its %s setup", scopeDir, entry.Label(), version.ProgramName))
 	}
 	link, _ := saved.FindLink(linkID)
 	return saved, link

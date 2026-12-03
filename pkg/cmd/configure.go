@@ -24,6 +24,7 @@ import (
 	"github.com/DopplerHQ/cli/pkg/models"
 	"github.com/DopplerHQ/cli/pkg/printer"
 	"github.com/DopplerHQ/cli/pkg/utils"
+	"github.com/DopplerHQ/cli/pkg/version"
 	"github.com/spf13/cobra"
 	"gopkg.in/gookit/color.v1"
 )
@@ -250,7 +251,7 @@ var configureResetCmd = &cobra.Command{
 		}
 
 		configuration.ClearConfig()
-		utils.Print("Configuration has been reset. Please run 'doppler login' to authenticate")
+		utils.Print(fmt.Sprintf("Configuration has been reset. Please run '%s login' to authenticate", version.ProgramName))
 	},
 }
 

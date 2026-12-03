@@ -16,6 +16,7 @@ limitations under the License.
 package tui
 
 import (
+	"fmt"
 	"log"
 	"os"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/DopplerHQ/cli/pkg/tui/common"
 	"github.com/DopplerHQ/cli/pkg/tui/gui"
 	"github.com/DopplerHQ/cli/pkg/utils"
+	"github.com/DopplerHQ/cli/pkg/version"
 )
 
 type App struct {
@@ -37,7 +39,7 @@ func Start(opts models.ScopedOptions) {
 	}
 
 	if cmn.Opts.EnclaveProject.Value == "" {
-		utils.Log("You must run `doppler setup` prior to launching the TUI")
+		utils.Log(fmt.Sprintf("You must run `%s setup` prior to launching the TUI", version.ProgramName))
 		os.Exit(1)
 	}
 

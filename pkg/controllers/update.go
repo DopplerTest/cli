@@ -55,7 +55,7 @@ func CheckUpdate(command string) (bool, models.VersionCheck) {
 	// also disable when explicitly calling 'update' command to avoid checking twice
 	disabledCommands := []string{"run", "secrets download", "update"}
 	for _, disabledCommand := range disabledCommands {
-		if command == fmt.Sprintf("doppler %s", disabledCommand) {
+		if command == fmt.Sprintf("%s %s", version.ProgramName, disabledCommand) {
 			utils.LogDebug("Skipping CLI upgrade check due to disallowed command")
 			return false, models.VersionCheck{}
 		}
