@@ -124,10 +124,14 @@ func StreamEvents(ctx context.Context, run string, follow bool, out io.Writer, i
 			}
 			pending = writeEvents(append(pending, data...), "", out)
 			// A file moved aside by a rotation is read to its end, then the new
-			// live file from its start.
+			// live file from its start. Until the new file is there, the moved one
+			// is still read: a writer that had it open before the rotation may
+			// add a last line to it. A line added after the new file appears is
+			// not read.
 			held, errHeld := live.Stat()
 			now, errNow := os.Stat(EventsPath())
-			if errHeld != nil || errNow != nil || !os.SameFile(held, now) {
+			rotated := errNow == nil && !os.SameFile(held, now)
+			if errHeld != nil || rotated || (errNow != nil && !errors.Is(errNow, os.ErrNotExist)) {
 				rest, _ := io.ReadAll(live)
 				writeEvents(append(pending, rest...), "", out)
 				live.Close()
