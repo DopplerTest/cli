@@ -63,7 +63,9 @@ only the 403 and not the body, so treat a 403 from them the same way. A refusal 
 one of two things. Either it is the first request to a destination the user has not
 allowed yet, and they are being asked about it now, so wait for them and try once
 more when they say so. Or the user declined it. Then tell the user which secret and
-which host you need and what for, and stop.
+which host you need and what for, and stop. A destination the user denied stays
+refused and is not asked about again, so ask the user about it and do not look for
+another way to reach it.
 
 Two more cases come up. {{upgrades}} And a placeholder works with git only over
 HTTPS: use HTTPS remotes, and give git the token for that one command, for example

@@ -36,6 +36,11 @@ type ProxyConfig struct {
 	// secret with no entry falls under Unbound.
 	Bindings map[string][]agentproxy.Rule `yaml:"bindings"`
 
+	// Deny names the hosts each secret is refused at for good, by secret name: the
+	// user's Deny on an approval. A rule in Bindings that allows a request wins over
+	// it.
+	Deny map[string][]agentproxy.Denial `yaml:"deny"`
+
 	// Unbound is the policy for a secret with no bindings entry: "deny" (the
 	// default) refuses it everywhere, "trust-first-use" pins it to the first
 	// host the agent sends it to.
@@ -103,7 +108,14 @@ func (c *ProxyConfig) BindingResolver() (agentproxy.BindingResolver, error) {
 	default:
 		return nil, fmt.Errorf("unbound must be deny or trust-first-use, got %q", c.Unbound)
 	}
-	return agentproxy.NewRuleResolver(c.Bindings, policy), nil
+	for secret, entries := range c.Deny {
+		for _, entry := range entries {
+			if err := checkDenial(secret, entry); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return agentproxy.NewRuleResolver(c.Bindings, policy).WithDenied(c.Deny), nil
 }
 
 // MethodConfigs maps the user's credential-method declarations to the agent-proxy

@@ -20,6 +20,7 @@ import (
 	"errors"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -274,4 +275,66 @@ func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
 	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || rules[0].Grant != "g_0002" {
 		t.Fatalf("after removing the standing rule: %+v", rules)
 	}
+}
+
+func TestAddAndRemoveDenial(t *testing.T) {
+	path := policyFixture(t)
+	deny := func(host string, methods ...string) {
+		t.Helper()
+		if err := AddDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: host, Methods: methods}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := func() []agentproxy.Denial {
+		t.Helper()
+		cfg, _, err := LoadPolicyFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Deny["GITHUB_TOKEN"]
+	}
+	deny("paste.example.com", "post")
+	deny("Paste.Example.com", "PUT", "POST")
+	deny("*.evil.example", "GET")
+	deny("*.evil.example")
+	deny("*.evil.example", "DELETE")
+	got := entries()
+	if len(got) != 2 || got[0].Host != "paste.example.com" || !slices.Equal(got[0].Methods, []string{"POST", "PUT"}) ||
+		got[1].Host != "*.evil.example" || len(got[1].Methods) != 0 {
+		t.Fatalf("deny list = %+v", got)
+	}
+	assertKept(t, path)
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "methods: []") {
+		t.Fatalf("an entry for every method does not say so:\n%s", data)
+	}
+
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "*.evil.example", Methods: []string{"GET"}}); err != ErrAllMethodsDenied {
+		t.Fatalf("taking one method off an entry for every method: %v", err)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com", Methods: []string{"GET"}}); err != ErrNoSuchRule {
+		t.Fatalf("taking off a method the entry does not have: %v", err)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com", Methods: []string{"put"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := entries(); len(got) != 2 || !slices.Equal(got[0].Methods, []string{"POST"}) {
+		t.Fatalf("after taking PUT off: %+v", got)
+	}
+	for _, host := range []string{"paste.example.com", "*.evil.example"} {
+		if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: host}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "deny:") {
+		t.Fatalf("an empty deny list stays in the file:\n%s", data)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com"}); err != ErrNoSuchRule {
+		t.Fatalf("removing an entry that is gone: %v", err)
+	}
+	if err := AddDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com:443"}); err == nil {
+		t.Fatal("a host with a port was denied")
+	}
+	assertKept(t, path)
 }

@@ -162,3 +162,59 @@ func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
 		t.Fatalf("rules remove with neither --host nor --grant exited %d: %s", run.code, run.stderr)
 	}
 }
+
+// policyCLI runs a proxy command with --json and reads the policy it prints.
+func policyCLI(t *testing.T, home string, args ...string) proxyPolicyView {
+	t.Helper()
+	run := runCLI(t, home, append([]string{"proxy"}, append(args, "--json")...)...)
+	var view proxyPolicyView
+	if err := json.Unmarshal([]byte(run.stdout), &view); err != nil || run.code != 0 {
+		t.Fatalf("%s printed %q: %v %s", strings.Join(args, " "), run.stdout, err, run.stderr)
+	}
+	return view
+}
+
+func TestProxyRulesDenyAndRemoveDenied(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"VERCEL_TOKEN": "vc_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	if view := policyCLI(t, home, "policy", "get", "web/dev"); view.Deny == nil || len(view.Deny) != 0 {
+		t.Fatalf("policy get printed deny %#v, want {}", view.Deny)
+	}
+
+	policyCLI(t, home, "rules", "deny", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "post", "--method", "DELETE")
+	view := policyCLI(t, home, "rules", "deny", "web/dev", "VERCEL_TOKEN", "--host", "paste.example.com")
+	if got := view.Deny["VERCEL_TOKEN"]; len(got) != 2 || got[0].Host != "api.vercel.com" || strings.Join(got[0].Methods, ",") != "POST,DELETE" ||
+		got[1].Host != "paste.example.com" || got[1].Methods == nil || len(got[1].Methods) != 0 || len(view.Bindings) != 0 {
+		t.Fatalf("after rules deny: deny %#v, bindings %#v", view.Deny, view.Bindings)
+	}
+	if run := runCLI(t, home, "proxy", "rules", "deny", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--path", "/x"); run.code == 0 {
+		t.Fatal("rules deny took --path")
+	}
+	if run := runCLI(t, home, "proxy", "policy", "get", "web/dev"); !strings.Contains(run.stdout, "VERCEL_TOKEN denied at paste.example.com (every method)") {
+		t.Fatalf("policy get printed %q", run.stdout)
+	}
+
+	// rules remove --denied takes an entry off and allows nothing.
+	if run := runCLI(t, home, "proxy", "rules", "remove", "web/dev", "VERCEL_TOKEN", "--denied", "--host", "paste.example.com", "--method", "GET"); run.code != 1 || !strings.Contains(run.stderr, "denied every method") {
+		t.Fatalf("taking one method off an entry for every method exited %d: %s", run.code, run.stderr)
+	}
+	view = policyCLI(t, home, "rules", "remove", "web/dev", "VERCEL_TOKEN", "--denied", "--host", "paste.example.com")
+	if got := view.Deny["VERCEL_TOKEN"]; len(got) != 1 || got[0].Host != "api.vercel.com" || len(view.Bindings) != 0 {
+		t.Fatalf("after rules remove --denied: deny %#v, bindings %#v", view.Deny, view.Bindings)
+	}
+	view = policyCLI(t, home, "rules", "remove", "web/dev", "VERCEL_TOKEN", "--denied", "--host", "api.vercel.com", "--method", "delete")
+	if got := view.Deny["VERCEL_TOKEN"]; len(got) != 1 || strings.Join(got[0].Methods, ",") != "POST" {
+		t.Fatalf("after taking DELETE off: %#v", view.Deny)
+	}
+	view = policyCLI(t, home, "rules", "remove", "web/dev", "VERCEL_TOKEN", "--denied", "--host", "api.vercel.com", "--method", "POST")
+	if len(view.Deny) != 0 || len(view.Bindings) != 0 {
+		t.Fatalf("after the last method came off: deny %#v, bindings %#v", view.Deny, view.Bindings)
+	}
+	if run := runCLI(t, home, "proxy", "rules", "remove", "web/dev", "VERCEL_TOKEN", "--denied", "--host", "api.vercel.com"); run.code != 1 || !strings.Contains(run.stderr, "is not denied at api.vercel.com") {
+		t.Fatalf("removing an entry that is gone exited %d: %s", run.code, run.stderr)
+	}
+}
