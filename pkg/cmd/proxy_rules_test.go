@@ -218,3 +218,44 @@ func TestProxyRulesDenyAndRemoveDenied(t *testing.T) {
 		t.Fatalf("removing an entry that is gone exited %d: %s", run.code, run.stderr)
 	}
 }
+
+func TestProxyRulesAddTakesWhatItAllowsOffTheDenyList(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"VERCEL_TOKEN": "vc_real"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	policyCLI(t, home, "rules", "deny", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "POST", "--method", "DELETE")
+	policyCLI(t, home, "rules", "deny", "web/dev", "VERCEL_TOKEN", "--host", "paste.example.com")
+
+	run := runCLI(t, home, "proxy", "rules", "add", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "POST")
+	if run.code != 0 || !strings.Contains(run.stdout, "No longer denied: VERCEL_TOKEN at api.vercel.com POST") {
+		t.Fatalf("rules add exited %d and printed %q %s", run.code, run.stdout, run.stderr)
+	}
+	if got := policyCLI(t, home, "policy", "get", "web/dev").Deny["VERCEL_TOKEN"]; len(got) != 2 || strings.Join(got[0].Methods, ",") != "DELETE" {
+		t.Fatalf("after rules add: %#v", got)
+	}
+
+	// An Allow Once grant ends, so it leaves the deny list alone.
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	link := readState(t, home).Links[0]
+	if run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "paste.example.com", "--link", link.ID); run.code != 0 {
+		t.Fatalf("rules allow-once exited %d: %s", run.code, run.stderr)
+	}
+	if got := policyCLI(t, home, "policy", "get", "web/dev").Deny["VERCEL_TOKEN"]; len(got) != 2 {
+		t.Fatalf("after rules allow-once: %#v", got)
+	}
+
+	// With --json, rules add names what it took off, and other commands do not.
+	view := policyCLI(t, home, "rules", "add", "web/dev", "VERCEL_TOKEN", "--host", "*.vercel.com")
+	if got := view.Undenied["VERCEL_TOKEN"]; len(view.Undenied) != 1 || len(got) != 1 || got[0].Host != "api.vercel.com" {
+		t.Fatalf("rules add --json printed undenied %#v", view.Undenied)
+	}
+	if got := view.Deny["VERCEL_TOKEN"]; len(got) != 1 || got[0].Host != "paste.example.com" {
+		t.Fatalf("after the wildcard rule: %#v", view.Deny)
+	}
+	if run := runCLI(t, home, "proxy", "policy", "get", "web/dev", "--json"); strings.Contains(run.stdout, "undenied") {
+		t.Fatalf("policy get printed undenied: %s", run.stdout)
+	}
+}

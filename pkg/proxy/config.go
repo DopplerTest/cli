@@ -38,7 +38,7 @@ type ProxyConfig struct {
 
 	// Deny names the hosts each secret is refused at for good, by secret name: the
 	// user's Deny on an approval. A rule in Bindings that allows a request wins over
-	// it.
+	// it, and a write that adds a rule takes what the rule allows off the entry.
 	Deny map[string][]agentproxy.Denial `yaml:"deny"`
 
 	// Unbound is the policy for a secret with no bindings entry: "deny" (the

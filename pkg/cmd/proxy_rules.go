@@ -43,6 +43,9 @@ type proxyPolicyView struct {
 	Deny        map[string][]agentproxy.Denial    `json:"deny"`
 	Methods     map[string]proxy.CredentialMethod `json:"methods"`
 	PassByValue []string                          `json:"pass_by_value"`
+	// Undenied is what rules add took off the deny list, by secret name. Other commands
+	// leave it out.
+	Undenied map[string][]agentproxy.Denial `json:"undenied,omitempty"`
 }
 
 func printProxyPolicy(entry proxy.ConfigEntry) {
@@ -150,10 +153,20 @@ var proxyRulesAddCmd = &cobra.Command{
 			utils.HandleError(err)
 		}
 		entry := addedConfig(cmd, state, args[0])
-		if err := proxy.AddBindingRule(entry.ID, args[1], ruleFromFlags(cmd)); err != nil {
+		cleared, err := proxy.AddBindingRule(entry.ID, args[1], ruleFromFlags(cmd))
+		if err != nil {
 			utils.HandleError(err)
 		}
-		printProxyPolicy(*entry)
+		view := proxyPolicyOf(*entry)
+		if len(cleared) > 0 {
+			view.Undenied = map[string][]agentproxy.Denial{args[1]: cleared}
+		}
+		if !utils.OutputJSON {
+			for _, e := range cleared {
+				fmt.Printf("No longer denied: %s at %s %s\n", args[1], e.Host, denyMethodsText(e.Methods))
+			}
+		}
+		printPolicyView(view)
 	},
 }
 
@@ -169,8 +182,9 @@ var proxyRulesDenyCmd = &cobra.Command{
 	Use:   "deny <config> <secret>",
 	Short: "Refuse a secret at a host for good",
 	Long: `Add the host to the secret's deny list. The proxy refuses the secret there and
-asks for no approval. A rule that allows the request still wins. rules remove
---denied takes the entry off and allows nothing.`,
+asks for no approval. A rule that allows the request still wins, and rules add
+takes the methods its rule allows off the entry. rules remove --denied takes the
+entry off and allows nothing.`,
 	Example: `doppler proxy rules deny web/dev GITHUB_TOKEN --host paste.example.com --method POST`,
 	Args:    cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {

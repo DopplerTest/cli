@@ -400,3 +400,80 @@ func TestProxyRefusesAnotherDopplerTokenAtTheAPI(t *testing.T) {
 		t.Fatalf("no refused event with reason doppler_token:\n%s", data)
 	}
 }
+
+// A host the user denied is refused with no approval, and a rule for it later takes it
+// off the deny list and lets the request through.
+func TestProxyRefusesADeniedHostUntilARuleAllowsIt(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("needs curl")
+	}
+	api, apiServer := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev_value"})
+	echo := &echoServer{}
+	upstream := httptest.NewTLSServer(echo)
+	t.Cleanup(upstream.Close)
+	caPath := filepath.Join(t.TempDir(), "upstream-ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(upstreamCAEnv, caPath)
+
+	home := t.TempDir()
+	if run := addConfig(t, home, apiServer.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--allow-private-egress", "--api-host", apiServer.URL)
+	link := readState(t, home).Links[0]
+	waitUntil(t, "the web/dev env file", func() bool {
+		env, _ := os.ReadFile(proxy.LinkEnvPath(link.ID))
+		return strings.Contains(string(env), "GITHUB_TOKEN=")
+	})
+	host := strings.Split(strings.TrimPrefix(upstream.URL, "https://"), ":")[0]
+	curl := func(path string) int {
+		return runCLIIn(t, home, home, nil, "proxy", "run", "--no-ca-trust", "--", "sh", "-c",
+			`curl -sS --fail --noproxy "" -H "Authorization: Bearer $GITHUB_TOKEN" "$0"`, upstream.URL+path).code
+	}
+	eventsFor := func(path string) []string {
+		t.Helper()
+		data, _ := os.ReadFile(filepath.Join(home, ".doppler", "proxy", "events.jsonl"))
+		var lines []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.Contains(line, `"path":"`+path+`"`) {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+
+	if run := runCLI(t, home, "proxy", "rules", "deny", "web/dev", "GITHUB_TOKEN", "--host", host); run.code != 0 {
+		t.Fatalf("rules deny exited %d: %s", run.code, run.stderr)
+	}
+	waitUntil(t, "the proxy to refuse the denied host", func() bool {
+		curl("/denied")
+		for _, line := range eventsFor("/denied") {
+			if strings.Contains(line, `"type":"refused"`) && strings.Contains(line, `"reason":"denied"`) {
+				return true
+			}
+		}
+		return false
+	})
+	if echo.last() != "" {
+		t.Fatalf("the upstream received %q from a denied request", echo.last())
+	}
+	if code := curl("/denied-again"); code == 0 {
+		t.Fatal("a second request to the denied host went through")
+	}
+	for _, line := range eventsFor("/denied-again") {
+		if strings.Contains(line, `"type":"binding_denied"`) {
+			t.Fatalf("a denied request asked for an approval: %s", line)
+		}
+	}
+
+	run := runCLI(t, home, "proxy", "rules", "add", "web/dev", "GITHUB_TOKEN", "--host", host)
+	if run.code != 0 || !strings.Contains(run.stdout, "No longer denied: GITHUB_TOKEN at "+host) {
+		t.Fatalf("rules add exited %d and printed %q %s", run.code, run.stdout, run.stderr)
+	}
+	waitUntil(t, "the allowed request to reach the upstream", func() bool {
+		return curl("/allowed") == 0 && echo.last() == "Bearer ghp_dev_value"
+	})
+}
