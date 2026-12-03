@@ -15,9 +15,9 @@
 #                     release-app workflow uses the same key.
 #
 # Publishes to:
-#   gs://doppler-proxy-beta/doppler-agent/<version>/doppler-agent_<version>_macOS_arm64.tar.gz
-#   gs://doppler-proxy-beta/doppler-agent/<version>/doppler-agent_<version>_macOS_amd64.tar.gz
-#   gs://doppler-proxy-beta/doppler-agent/<version>/checksums.txt
+#   gs://doppler-agent-proxy-preview/doppler-agent/<version>/doppler-agent_<version>_macOS_arm64.tar.gz
+#   gs://doppler-agent-proxy-preview/doppler-agent/<version>/doppler-agent_<version>_macOS_amd64.tar.gz
+#   gs://doppler-agent-proxy-preview/doppler-agent/<version>/checksums.txt
 #
 # These paths are the ones prepare-cli.sh reads, so they change together with that script.
 # The job summary prints the lines to put in the app's src-tauri/bundled-cli.conf.
@@ -38,7 +38,7 @@ concurrency:
   group: release-preview
 
 env:
-  BUCKET: doppler-proxy-beta
+  BUCKET: doppler-agent-proxy-preview
   VERSION: ${{ inputs.version }}
 
 jobs:
