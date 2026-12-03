@@ -335,3 +335,18 @@ func TestLoadPolicyFileNamesTheKeysItIgnores(t *testing.T) {
 		t.Fatalf("unbound = %q, ignored = %v", cfg.Unbound, ignored)
 	}
 }
+
+func TestLoadPolicyFileRefusesABadDenyEntry(t *testing.T) {
+	for _, deny := range []string{
+		"deny:\n  A_TOKEN:\n    - host: api.example.com/x\n      methods: []\n",
+		"deny:\n  A_TOKEN:\n    - host: api.example.com\n      method: [GET]\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(deny), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadPolicyFile(path); err == nil {
+			t.Errorf("LoadPolicyFile() loaded %q", deny)
+		}
+	}
+}

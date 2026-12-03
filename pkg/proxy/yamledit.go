@@ -271,27 +271,31 @@ func bindingsOf(root *yaml.Node) *yaml.Node {
 }
 
 // AddBindingRule adds rule to secret's bindings in the policy file of configID. A rule
-// that is already there is not added twice.
-func AddBindingRule(configID, secret string, rule agentproxy.Rule) error {
+// that is already there is not added twice. In the same write it takes what the rule
+// allows off secret's deny list, and returns what it took off.
+func AddBindingRule(configID, secret string, rule agentproxy.Rule) (cleared []agentproxy.Denial, err error) {
 	if err := checkRule(secret, rule); err != nil {
-		return err
+		return nil, err
 	}
-	return editConfigPolicy(configID, func(root *yaml.Node) error {
+	err = editConfigPolicy(configID, func(root *yaml.Node) error {
+		cleared = nil
 		bindings := bindingsOf(root)
 		rules := mapValue(bindings, secret)
 		if rules == nil || rules.Kind != yaml.SequenceNode {
 			rules = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
 			setMapValue(bindings, secret, rules)
 		}
-		for _, item := range rules.Content {
+		if !slices.ContainsFunc(rules.Content, func(item *yaml.Node) bool {
 			var existing agentproxy.Rule
-			if item.Decode(&existing) == nil && sameRule(existing, rule) {
-				return nil
-			}
+			return item.Decode(&existing) == nil && sameRule(existing, rule)
+		}) {
+			rules.Content = append(rules.Content, ruleNode(rule))
 		}
-		rules.Content = append(rules.Content, ruleNode(rule))
-		return nil
+		var err error
+		cleared, err = clearDenied(root, secret, rule)
+		return err
 	})
+	return cleared, err
 }
 
 // ErrNoSuchRule is RemoveBindingRule's error when no rule matches.
@@ -451,4 +455,216 @@ func SetPolicyValue(configID, key, value string) error {
 		return fmt.Errorf("%q is not a policy key. Keys: unbound, pass_by_value, method.<SECRET>", key)
 	}
 	return editConfigPolicy(configID, edit)
+}
+
+// denialNode is entry as a policy file writes it. methods is always written, so an
+// entry for every method reads as one.
+func denialNode(entry agentproxy.Denial) *yaml.Node {
+	m := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapValue(m, "host", scalar(entry.Host))
+	methods := sequence(entry.Methods)
+	methods.Style = yaml.FlowStyle
+	setMapValue(m, "methods", methods)
+	return m
+}
+
+func checkDenial(secret string, entry agentproxy.Denial) error {
+	return checkRule(secret, agentproxy.Rule{Host: entry.Host})
+}
+
+// denialsOf decodes secret's deny list in a policy file. A secret with none has a
+// nil list. Entries a hand edit left for the same host are read as one, with every
+// method either names, so each edit below sees one entry per host.
+func denialsOf(root *yaml.Node, secret string) ([]agentproxy.Denial, error) {
+	list := denialsNode(root, secret)
+	if list == nil {
+		return nil, nil
+	}
+	var read []agentproxy.Denial
+	if err := list.Decode(&read); err != nil {
+		return nil, fmt.Errorf("the deny list of %s: %w", secret, err)
+	}
+	var entries []agentproxy.Denial
+	for _, e := range read {
+		host, methods := strings.ToLower(strings.TrimSpace(e.Host)), upperMethods(e.Methods)
+		i := slices.IndexFunc(entries, func(have agentproxy.Denial) bool { return have.Host == host })
+		switch {
+		case i < 0:
+			entries = append(entries, agentproxy.Denial{Host: host, Methods: methods})
+		case len(entries[i].Methods) == 0:
+		case len(methods) == 0:
+			entries[i].Methods = methods
+		default:
+			entries[i].Methods = upperMethods(append(entries[i].Methods, methods...))
+		}
+	}
+	return entries, nil
+}
+
+// denialsNode is secret's deny list in a policy file, or nil.
+func denialsNode(root *yaml.Node, secret string) *yaml.Node {
+	deny := mapValue(root, "deny")
+	if deny == nil || deny.Kind != yaml.MappingNode {
+		return nil
+	}
+	list := mapValue(deny, secret)
+	if list == nil || list.Kind != yaml.SequenceNode {
+		return nil
+	}
+	return list
+}
+
+// sameDenial reports whether a and b deny the same host and methods.
+func sameDenial(a, b agentproxy.Denial) bool {
+	sorted := func(ms []string) []string {
+		out := upperMethods(ms)
+		slices.Sort(out)
+		return out
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Host), strings.TrimSpace(b.Host)) && slices.Equal(sorted(a.Methods), sorted(b.Methods))
+}
+
+// setDenials writes secret's deny list in a policy file. An entry that is already
+// there keeps its node, and so its comments. An empty list removes the secret, and a
+// deny mapping left empty is removed.
+func setDenials(root *yaml.Node, secret string, entries []agentproxy.Denial) {
+	deny := mapValue(root, "deny")
+	if deny == nil || deny.Kind != yaml.MappingNode {
+		if len(entries) == 0 {
+			return
+		}
+		deny = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapValue(root, "deny", deny)
+	}
+	if len(entries) == 0 {
+		deleteMapValue(deny, secret)
+		if len(deny.Content) == 0 {
+			deleteMapValue(root, "deny")
+		}
+		return
+	}
+	var old []*yaml.Node
+	if list := denialsNode(root, secret); list != nil {
+		old = list.Content
+	}
+	list := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	for _, entry := range entries {
+		i := slices.IndexFunc(old, func(item *yaml.Node) bool {
+			var have agentproxy.Denial
+			return item.Decode(&have) == nil && sameDenial(have, entry)
+		})
+		if i < 0 {
+			list.Content = append(list.Content, denialNode(entry))
+			continue
+		}
+		list.Content = append(list.Content, old[i])
+		old = slices.Delete(old, i, i+1)
+	}
+	setMapValue(deny, secret, list)
+}
+
+// clearDenied takes what rule allows off secret's deny list in a policy file, with the
+// library's rule for what a rule covers, and returns what it took off: each entry it
+// dropped, and the methods it took out of each entry it kept. denialsOf leaves one
+// entry per host, so an entry Undeny keeps is found by its host.
+func clearDenied(root *yaml.Node, secret string, rule agentproxy.Rule) ([]agentproxy.Denial, error) {
+	entries, err := denialsOf(root, secret)
+	if err != nil || len(entries) == 0 {
+		return nil, err
+	}
+	kept := agentproxy.Undeny(entries, rule)
+	var cleared []agentproxy.Denial
+	for _, e := range entries {
+		i := slices.IndexFunc(kept, func(k agentproxy.Denial) bool { return k.Host == e.Host })
+		if i < 0 {
+			cleared = append(cleared, e)
+			continue
+		}
+		if gone := slices.DeleteFunc(slices.Clone(e.Methods), func(m string) bool { return slices.Contains(kept[i].Methods, m) }); len(gone) > 0 {
+			cleared = append(cleared, agentproxy.Denial{Host: e.Host, Methods: gone})
+		}
+	}
+	if len(cleared) > 0 {
+		setDenials(root, secret, kept)
+	}
+	return cleared, nil
+}
+
+func upperMethods(methods []string) []string {
+	out := make([]string, 0, len(methods))
+	for _, m := range methods {
+		if m = strings.ToUpper(strings.TrimSpace(m)); m != "" && !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// AddDenial denies secret at entry's host for good in the policy file of configID.
+// A host secret already has an entry for gets entry's methods added to it, so a host
+// has one entry. No methods means every method.
+func AddDenial(configID, secret string, entry agentproxy.Denial) error {
+	if err := checkDenial(secret, entry); err != nil {
+		return err
+	}
+	host, methods := strings.ToLower(entry.Host), upperMethods(entry.Methods)
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		entries, err := denialsOf(root, secret)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(entries, func(e agentproxy.Denial) bool { return e.Host == host })
+		switch {
+		case i < 0:
+			entries = append(entries, agentproxy.Denial{Host: host, Methods: methods})
+		case len(entries[i].Methods) == 0:
+		case len(methods) == 0:
+			entries[i].Methods = methods
+		default:
+			entries[i].Methods = upperMethods(append(entries[i].Methods, methods...))
+		}
+		setDenials(root, secret, entries)
+		return nil
+	})
+}
+
+// ErrAllMethodsDenied is RemoveDenial's error when methods are named for an entry
+// that denies every method.
+var ErrAllMethodsDenied = errors.New("the entry denies every method")
+
+// RemoveDenial takes entry off secret's deny list in the policy file of configID,
+// allowing nothing. With methods, only those come off the host's entry, and an entry
+// left with none is removed. With none, the host's whole entry comes off.
+func RemoveDenial(configID, secret string, entry agentproxy.Denial) error {
+	if err := checkDenial(secret, entry); err != nil {
+		return err
+	}
+	host, methods := strings.ToLower(entry.Host), upperMethods(entry.Methods)
+	return editConfigPolicy(configID, func(root *yaml.Node) error {
+		entries, err := denialsOf(root, secret)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(entries, func(e agentproxy.Denial) bool { return e.Host == host })
+		if i < 0 {
+			return ErrNoSuchRule
+		}
+		switch {
+		case len(methods) == 0:
+			entries = slices.Delete(entries, i, i+1)
+		case len(entries[i].Methods) == 0:
+			return ErrAllMethodsDenied
+		default:
+			denied := entries[i].Methods
+			left := slices.DeleteFunc(slices.Clone(denied), func(m string) bool { return slices.Contains(methods, m) })
+			if len(left) == len(denied) {
+				return ErrNoSuchRule
+			}
+			if entries[i].Methods = left; len(left) == 0 {
+				entries = slices.Delete(entries, i, i+1)
+			}
+		}
+		setDenials(root, secret, entries)
+		return nil
+	})
 }

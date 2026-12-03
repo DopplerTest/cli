@@ -40,11 +40,20 @@ type proxyPolicyView struct {
 	PolicyPath  string                            `json:"policy_path"`
 	Unbound     string                            `json:"unbound"`
 	Bindings    map[string][]agentproxy.Rule      `json:"bindings"`
+	Deny        map[string][]agentproxy.Denial    `json:"deny"`
 	Methods     map[string]proxy.CredentialMethod `json:"methods"`
 	PassByValue []string                          `json:"pass_by_value"`
+	// Undenied is what rules add took off the deny list, by secret name. Other commands
+	// leave it out.
+	Undenied map[string][]agentproxy.Denial `json:"undenied,omitempty"`
 }
 
 func printProxyPolicy(entry proxy.ConfigEntry) {
+	printPolicyView(proxyPolicyOf(entry))
+}
+
+// proxyPolicyOf reads the policy file of entry.
+func proxyPolicyOf(entry proxy.ConfigEntry) proxyPolicyView {
 	path := proxy.ConfigPolicyPath(entry.ID)
 	cfg, _, err := proxy.LoadPolicyFile(path)
 	if err != nil {
@@ -56,6 +65,7 @@ func printProxyPolicy(entry proxy.ConfigEntry) {
 		PolicyPath:  path,
 		Unbound:     cfg.Unbound,
 		Bindings:    map[string][]agentproxy.Rule{},
+		Deny:        map[string][]agentproxy.Denial{},
 		Methods:     map[string]proxy.CredentialMethod{},
 		PassByValue: []string{},
 	}
@@ -67,10 +77,23 @@ func printProxyPolicy(entry proxy.ConfigEntry) {
 			view.Bindings[name] = rules
 		}
 	}
+	for name, entries := range cfg.Deny {
+		if len(entries) == 0 {
+			continue
+		}
+		view.Deny[name] = make([]agentproxy.Denial, len(entries))
+		for i, e := range entries {
+			view.Deny[name][i] = agentproxy.Denial{Host: e.Host, Methods: append([]string{}, e.Methods...)}
+		}
+	}
 	for name, m := range cfg.Methods {
 		view.Methods[name] = m
 	}
 	view.PassByValue = append(view.PassByValue, cfg.PassByValue...)
+	return view
+}
+
+func printPolicyView(view proxyPolicyView) {
 	if utils.OutputJSON {
 		printer.JSON(view)
 		return
@@ -85,6 +108,16 @@ func printProxyPolicy(entry proxy.ConfigEntry) {
 	for _, name := range names {
 		for _, r := range view.Bindings[name] {
 			fmt.Printf("  %s -> %s %s %s\n", name, r.Host, strings.Join(r.Methods, ","), strings.Join(r.Paths, ","))
+		}
+	}
+	names = names[:0]
+	for name := range view.Deny {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, e := range view.Deny[name] {
+			fmt.Printf("  %s denied at %s %s\n", name, e.Host, denyMethodsText(e.Methods))
 		}
 	}
 	if len(view.PassByValue) > 0 {
@@ -120,7 +153,48 @@ var proxyRulesAddCmd = &cobra.Command{
 			utils.HandleError(err)
 		}
 		entry := addedConfig(cmd, state, args[0])
-		if err := proxy.AddBindingRule(entry.ID, args[1], ruleFromFlags(cmd)); err != nil {
+		cleared, err := proxy.AddBindingRule(entry.ID, args[1], ruleFromFlags(cmd))
+		if err != nil {
+			utils.HandleError(err)
+		}
+		view := proxyPolicyOf(*entry)
+		if len(cleared) > 0 {
+			view.Undenied = map[string][]agentproxy.Denial{args[1]: cleared}
+		}
+		if !utils.OutputJSON {
+			for _, e := range cleared {
+				fmt.Printf("No longer denied: %s at %s %s\n", args[1], e.Host, denyMethodsText(e.Methods))
+			}
+		}
+		printPolicyView(view)
+	},
+}
+
+// denyMethodsText names the methods of a deny entry, where none means every method.
+func denyMethodsText(methods []string) string {
+	if len(methods) == 0 {
+		return "(every method)"
+	}
+	return strings.Join(methods, ",")
+}
+
+var proxyRulesDenyCmd = &cobra.Command{
+	Use:   "deny <config> <secret>",
+	Short: "Refuse a secret at a host for good",
+	Long: `Add the host to the secret's deny list. The proxy refuses the secret there and
+asks for no approval. A rule that allows the request still wins, and rules add
+takes the methods its rule allows off the entry. rules remove --denied takes the
+entry off and allows nothing.`,
+	Example: `doppler proxy rules deny web/dev GITHUB_TOKEN --host paste.example.com --method POST`,
+	Args:    cobra.ExactArgs(2),
+	Run: func(cmd *cobra.Command, args []string) {
+		state, err := proxy.LoadState()
+		if err != nil {
+			utils.HandleError(err)
+		}
+		entry := addedConfig(cmd, state, args[0])
+		rule := ruleFromFlags(cmd)
+		if err := proxy.AddDenial(entry.ID, args[1], agentproxy.Denial{Host: rule.Host, Methods: rule.Methods}); err != nil {
 			utils.HandleError(err)
 		}
 		printProxyPolicy(*entry)
@@ -129,12 +203,16 @@ var proxyRulesAddCmd = &cobra.Command{
 
 var proxyRulesRemoveCmd = &cobra.Command{
 	Use:   "remove <config> <secret>",
-	Short: "Remove the rule of a secret that has this host, paths and methods, or a grant",
+	Short: "Remove the rule of a secret that has this host, paths and methods, a grant, or a deny entry",
 	Args:  cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
 		host, _ := cmd.Flags().GetString("host")
 		if grant, _ := cmd.Flags().GetString("grant"); (host == "") == (grant == "") {
 			utils.HandleError(errors.New("pass --host, or --grant to remove an Allow Once grant"))
+		}
+		denied, _ := cmd.Flags().GetBool("denied")
+		if paths, _ := cmd.Flags().GetStringSlice("path"); denied && (host == "" || len(paths) > 0) {
+			utils.HandleError(errors.New("--denied takes --host and --method only"))
 		}
 		state, err := proxy.LoadState()
 		if err != nil {
@@ -142,6 +220,21 @@ var proxyRulesRemoveCmd = &cobra.Command{
 		}
 		entry := addedConfig(cmd, state, args[0])
 		grant, _ := cmd.Flags().GetString("grant")
+		if denied {
+			rule := ruleFromFlags(cmd)
+			err = proxy.RemoveDenial(entry.ID, args[1], agentproxy.Denial{Host: rule.Host, Methods: rule.Methods})
+			if errors.Is(err, proxy.ErrNoSuchRule) {
+				utils.HandleError(fmt.Errorf("%s is not denied at %s with those methods in %s", args[1], rule.Host, entry.Label()))
+			}
+			if errors.Is(err, proxy.ErrAllMethodsDenied) {
+				utils.HandleError(fmt.Errorf("%s is denied every method at %s in %s. Leave out --method to take the whole entry off", args[1], rule.Host, entry.Label()))
+			}
+			if err != nil {
+				utils.HandleError(err)
+			}
+			printProxyPolicy(*entry)
+			return
+		}
 		if grant != "" {
 			err = proxy.RemoveGrant(entry.ID, grant)
 		} else {
@@ -255,7 +348,12 @@ func init() {
 		c.Flags().StringSlice("method", nil, "HTTP method the rule allows, repeat for more (default every method)")
 		proxyRulesCmd.AddCommand(c)
 	}
+	proxyRulesDenyCmd.Flags().String("host", "", "host the secret is refused at, such as api.example.com or *.example.com")
+	proxyRulesDenyCmd.Flags().StringSlice("method", nil, "HTTP method refused, repeat for more (default every method)")
+	proxyRulesCmd.AddCommand(proxyRulesDenyCmd)
 	_ = proxyRulesAddCmd.MarkFlagRequired("host")
+	_ = proxyRulesDenyCmd.MarkFlagRequired("host")
+	proxyRulesRemoveCmd.Flags().Bool("denied", false, "take the host, or only the --method methods, off the secret's deny list")
 	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("host")
 	proxyRulesAllowOnceCmd.Flags().String("link", "", "the link whose requests the grant allows, by ID")
 	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("link")

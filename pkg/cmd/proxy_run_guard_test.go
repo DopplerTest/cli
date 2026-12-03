@@ -96,6 +96,7 @@ func TestInsideAProxyRunTheCLIRefusesCommandsThatChangeTheProxyOrTheLogin(t *tes
 		{"proxy bindings", []string{"web/dev"}},
 		{"proxy rules add", []string{"web/dev", "GITHUB_TOKEN", "--host", "api.github.com"}},
 		{"proxy rules allow-once", []string{"web/dev", "GITHUB_TOKEN", "--host", "api.github.com"}},
+		{"proxy rules deny", []string{"web/dev", "GITHUB_TOKEN", "--host", "api.github.com"}},
 		{"proxy rules remove", []string{"web/dev", "GITHUB_TOKEN", "--host", "api.github.com"}},
 		{"proxy policy set", []string{"web/dev", "unbound", "trust-first-use"}},
 		{"proxy settings set", []string{"passthrough", "example.com"}},

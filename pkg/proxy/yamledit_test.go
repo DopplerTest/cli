@@ -20,6 +20,7 @@ import (
 	"errors"
 	agentproxy "github.com/DopplerTest/agent-proxy"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -113,7 +114,7 @@ func TestAddAndRemoveBindingRule(t *testing.T) {
 	path := policyFixture(t)
 	rule := agentproxy.Rule{Host: "api.github.com", Paths: []string{"/repos/**"}, Methods: []string{"GET"}}
 	for i := 0; i < 2; i++ {
-		if err := AddBindingRule("cfg-1", "GITHUB_TOKEN", rule); err != nil {
+		if _, err := AddBindingRule("cfg-1", "GITHUB_TOKEN", rule); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -151,7 +152,7 @@ func TestAddAndRemoveBindingRule(t *testing.T) {
 func TestAddBindingRuleRefusesABadSecretOrHost(t *testing.T) {
 	policyFixture(t)
 	for _, c := range []struct{ secret, host string }{{"A-B", "api.x.com"}, {"A", ""}, {"A", "https://api.x.com"}, {"A", "api.x.com/path"}} {
-		if err := AddBindingRule("cfg-1", c.secret, agentproxy.Rule{Host: c.host}); err == nil {
+		if _, err := AddBindingRule("cfg-1", c.secret, agentproxy.Rule{Host: c.host}); err == nil {
 			t.Errorf("AddBindingRule(%q, %q) succeeded", c.secret, c.host)
 		}
 	}
@@ -159,7 +160,7 @@ func TestAddBindingRuleRefusesABadSecretOrHost(t *testing.T) {
 
 func TestAPolicyEditForARemovedConfigMakesNoFile(t *testing.T) {
 	useTempHome(t)
-	err := AddBindingRule("cfg-gone", "A_TOKEN", agentproxy.Rule{Host: "api.example.com"})
+	_, err := AddBindingRule("cfg-gone", "A_TOKEN", agentproxy.Rule{Host: "api.example.com"})
 	if !errors.Is(err, ErrConfigNotAdded) {
 		t.Fatalf("AddBindingRule() for a config not added = %v", err)
 	}
@@ -207,7 +208,7 @@ func TestSetPolicyValue(t *testing.T) {
 func TestAddAndRemoveGrant(t *testing.T) {
 	path := policyFixture(t)
 	standing := agentproxy.Rule{Host: "api.vercel.com"}
-	if err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
+	if _, err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
 		t.Fatal(err)
 	}
 	grant := agentproxy.Rule{Host: "api.vercel.com", Methods: []string{"POST"}, Once: true,
@@ -261,7 +262,7 @@ func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
 	path := policyFixture(t)
 	standing := agentproxy.Rule{Host: "api.vercel.com"}
 	grant := agentproxy.Rule{Host: "api.vercel.com", Once: true, Expires: time.Now().Add(time.Minute), Grant: "g_0002", Run: "r_00000001", Link: "lnk_00000001"}
-	if err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
+	if _, err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
@@ -274,4 +275,164 @@ func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
 	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || rules[0].Grant != "g_0002" {
 		t.Fatalf("after removing the standing rule: %+v", rules)
 	}
+}
+
+func TestAddAndRemoveDenial(t *testing.T) {
+	path := policyFixture(t)
+	deny := func(host string, methods ...string) {
+		t.Helper()
+		if err := AddDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: host, Methods: methods}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := func() []agentproxy.Denial {
+		t.Helper()
+		cfg, _, err := LoadPolicyFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Deny["GITHUB_TOKEN"]
+	}
+	deny("paste.example.com", "post")
+	deny("Paste.Example.com", "PUT", "POST")
+	deny("*.evil.example", "GET")
+	deny("*.evil.example")
+	deny("*.evil.example", "DELETE")
+	got := entries()
+	if len(got) != 2 || got[0].Host != "paste.example.com" || !slices.Equal(got[0].Methods, []string{"POST", "PUT"}) ||
+		got[1].Host != "*.evil.example" || len(got[1].Methods) != 0 {
+		t.Fatalf("deny list = %+v", got)
+	}
+	assertKept(t, path)
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "methods: []") {
+		t.Fatalf("an entry for every method does not say so:\n%s", data)
+	}
+
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "*.evil.example", Methods: []string{"GET"}}); err != ErrAllMethodsDenied {
+		t.Fatalf("taking one method off an entry for every method: %v", err)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com", Methods: []string{"GET"}}); err != ErrNoSuchRule {
+		t.Fatalf("taking off a method the entry does not have: %v", err)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com", Methods: []string{"put"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := entries(); len(got) != 2 || !slices.Equal(got[0].Methods, []string{"POST"}) {
+		t.Fatalf("after taking PUT off: %+v", got)
+	}
+	for _, host := range []string{"paste.example.com", "*.evil.example"} {
+		if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: host}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, _ = os.ReadFile(path)
+	if strings.Contains(string(data), "deny:") {
+		t.Fatalf("an empty deny list stays in the file:\n%s", data)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com"}); err != ErrNoSuchRule {
+		t.Fatalf("removing an entry that is gone: %v", err)
+	}
+	if err := AddDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "paste.example.com:443"}); err == nil {
+		t.Fatal("a host with a port was denied")
+	}
+	assertKept(t, path)
+}
+
+// Adding a rule takes what it allows off the secret's deny list in the same write, and
+// says what it took off.
+func TestAddBindingRuleTakesWhatItAllowsOffTheDenyList(t *testing.T) {
+	path := policyFixture(t)
+	for _, e := range []agentproxy.Denial{
+		{Host: "api.vercel.com", Methods: []string{"POST", "DELETE"}},
+		{Host: "paste.example.com"},
+	} {
+		if err := AddDenial("cfg-1", "VERCEL_TOKEN", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := AddDenial("cfg-1", "OTHER_TOKEN", agentproxy.Denial{Host: "api.vercel.com"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cleared, err := AddBindingRule("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "api.vercel.com", Methods: []string{"POST"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleared) != 1 || cleared[0].Host != "api.vercel.com" || !slices.Equal(cleared[0].Methods, []string{"POST"}) {
+		t.Fatalf("cleared = %+v", cleared)
+	}
+	cfg, _, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Deny["VERCEL_TOKEN"]; len(got) != 2 || !slices.Equal(got[0].Methods, []string{"DELETE"}) || got[1].Host != "paste.example.com" {
+		t.Fatalf("VERCEL_TOKEN deny list = %+v", got)
+	}
+	if got := cfg.Deny["OTHER_TOKEN"]; len(got) != 1 {
+		t.Fatalf("another secret's deny list changed: %+v", got)
+	}
+
+	if cleared, err = AddBindingRule("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "*.vercel.com"}); err != nil || len(cleared) != 1 {
+		t.Fatalf("a wildcard rule cleared %+v: %v", cleared, err)
+	}
+	cfg, _, _ = LoadPolicyFile(path)
+	if got := cfg.Deny["VERCEL_TOKEN"]; len(got) != 1 || got[0].Host != "paste.example.com" {
+		t.Fatalf("after the wildcard rule: %+v", got)
+	}
+
+	// The stub sync still reads a file with a deny list.
+	if added, err := MergeBindingStubs(path, []string{"NEW_TOKEN"}); err != nil || len(added) != 1 {
+		t.Fatalf("MergeBindingStubs() = %v, %v", added, err)
+	}
+	if cfg, _, err = LoadPolicyFile(path); err != nil || len(cfg.Deny["VERCEL_TOKEN"]) != 1 {
+		data, _ := os.ReadFile(path)
+		t.Fatalf("after the stub sync: %v\n%s", err, data)
+	}
+	assertKept(t, path)
+}
+
+// A hand edit can leave two entries for one host. The edits read them as one, so what
+// they print and what they leave in the file agree, and an entry's comment is kept.
+func TestDenyEditsReadEntriesForOneHostAsOne(t *testing.T) {
+	path := policyFixture(t)
+	data, _ := os.ReadFile(path)
+	data = append(data, []byte(`deny:
+  GITHUB_TOKEN:
+    - host: paste.example.com
+      methods: [get, POST]
+    - host: Paste.example.com
+      methods: [PUT]
+    # the user denied this one in the app
+    - host: other.example.com
+      methods: []
+`)...)
+	if err := WriteFileAtomic(path, data); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := AddBindingRule("cfg-1", "GITHUB_TOKEN", agentproxy.Rule{Host: "paste.example.com", Methods: []string{"POST"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cleared) != 1 || !slices.Equal(cleared[0].Methods, []string{"POST"}) {
+		t.Fatalf("cleared = %+v", cleared)
+	}
+	cfg, _, err := LoadPolicyFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Deny["GITHUB_TOKEN"]; len(got) != 2 || got[0].Host != "paste.example.com" || !slices.Equal(got[0].Methods, []string{"GET", "PUT"}) {
+		t.Fatalf("deny list = %+v", got)
+	}
+	if err := RemoveDenial("cfg-1", "GITHUB_TOKEN", agentproxy.Denial{Host: "PASTE.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _ = LoadPolicyFile(path)
+	if got := cfg.Deny["GITHUB_TOKEN"]; len(got) != 1 || got[0].Host != "other.example.com" {
+		t.Fatalf("after removing the host: %+v", got)
+	}
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "# the user denied this one in the app") {
+		t.Fatalf("the entry's comment is gone:\n%s", data)
+	}
+	assertKept(t, path)
 }
