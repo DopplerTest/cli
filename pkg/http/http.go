@@ -170,7 +170,19 @@ func DeleteRequest(url *url.URL, verifyTLS bool, headers map[string]string, body
 	return statusCode, respHeaders, body, nil
 }
 
+// CheckToken, when set, is given the Doppler token of each request before the request is
+// sent. A request whose token it refuses is not sent, and fails with its error.
+var CheckToken func(token string) error
+
 func request(req *http.Request, verifyTLS bool, allowTimeout bool, allowRetry bool) (*http.Response, error) {
+	if CheckToken != nil {
+		if token, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer "); ok {
+			if err := CheckToken(token); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// set headers
 	req.Header.Set("client-sdk", "go-cli")
 	req.Header.Set("client-version", version.ProgramVersion)
