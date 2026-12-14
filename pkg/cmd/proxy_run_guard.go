@@ -89,6 +89,26 @@ func runFolderLink(state *proxy.ProxyState) (*proxy.LinkEntry, bool) {
 	return link, true
 }
 
+// runFolders are the links of the folders under the start folder of the run, or of the
+// current directory outside a run, in folder order.
+func runFolders(state *proxy.ProxyState) []proxy.LinkEntry {
+	startDir := os.Getenv(proxyRunStartDirEnv)
+	if proxyRunLink() == "" {
+		startDir, _ = resolvedDirectory("")
+	}
+	var folders []proxy.LinkEntry
+	if startDir == "" {
+		return folders
+	}
+	for _, link := range state.Links {
+		if underStartDir(startDir, link.Dir) {
+			folders = append(folders, link)
+		}
+	}
+	slices.SortFunc(folders, func(a, b proxy.LinkEntry) int { return strings.Compare(a.Dir, b.Dir) })
+	return folders
+}
+
 // underStartDir reports whether dir is a folder inside startDir and not startDir itself,
 // whose link is the run's start link or the one a flag chose.
 func underStartDir(startDir, dir string) bool {

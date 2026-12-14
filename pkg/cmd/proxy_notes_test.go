@@ -154,3 +154,48 @@ func TestProxyNotesLinkASetUpDirectory(t *testing.T) {
 		t.Fatalf("links = %+v, want one for %s", readState(t, home).Links, dir)
 	}
 }
+
+// Notes list the linked folders under the current directory, or inside a run under the
+// folder it started in, each with its config and hosts. A folder outside is not listed.
+func TestProxyNotesListTheLinkedFoldersUnderTheStart(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	t.Setenv("HOME", home)
+	if err := proxy.WriteFileAtomic(proxy.ConfigPolicyPath("cfg-web-prd"), []byte("bindings:\n  GITHUB_TOKEN:\n    - host: prd.example.com\n")); err != nil {
+		t.Fatal(err)
+	}
+	start := linkedDir(t, "server")
+	nested := filepath.Join(start, "tokens-server")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := linkedDir(t, "elsewhere")
+	startLink := linkJSON(t, home, "proxy", "link", "web/dev", "--dir", start)
+	linkJSON(t, home, "proxy", "link", "web/prd", "--dir", nested)
+	linkJSON(t, home, "proxy", "link", "web/prd", "--dir", outside)
+	inRun := []string{proxyRunMarkEnv + "=" + startLink.ID, proxyRunStartDirEnv + "=" + start, proxyRunStartLinkEnv + "=" + startLink.ID}
+
+	for _, c := range []struct {
+		name string
+		env  []string
+	}{
+		{"outside a run", nil},
+		{"inside a run", inRun},
+	} {
+		run := runCLIIn(t, home, start, c.env, "proxy", "notes")
+		n := strings.Join(strings.Fields(run.stdout), " ")
+		if run.code != 0 || !strings.Contains(n, "- "+nested+" (web/prd) - GITHUB_TOKEN: prd.example.com") || !strings.Contains(n, " proxy run -- <command>`") || strings.Contains(n, outside) || strings.Contains(n, "- "+start+" ") {
+			t.Errorf("notes %s exited %d: %s %s", c.name, run.code, run.stdout, run.stderr)
+		}
+	}
+	if run := runCLIIn(t, home, outside, nil, "proxy", "notes"); run.code != 0 || strings.Contains(run.stdout, "Folders with their own secrets") {
+		t.Errorf("notes in a folder with no linked folder under it exited %d: %s", run.code, run.stdout)
+	}
+}

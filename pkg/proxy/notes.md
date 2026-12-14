@@ -55,7 +55,7 @@ set the policy for secrets with no binding to "Ask me". Never decide on their be
 that a destination is not allowed, and never go looking for another way to reach it:
 a refusal is the user's decision, not an obstacle.
 
-## When a request is refused
+{{folders}}## When a request is refused
 
 A refused request comes back as HTTP 403 with a body that starts
 "Doppler agent-proxy refused", or the connection fails. The AWS CLI and SDKs show
