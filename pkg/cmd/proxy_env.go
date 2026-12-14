@@ -274,12 +274,42 @@ func (r proxyRun) environ(base []string) []string {
 			files[i].Path = r.caPath
 		}
 	}
+	agentEnv := append(append([]string{"HTTPS_PROXY=" + r.proxyURL, "HTTP_PROXY=" + r.proxyURL}, r.entries...), proxyRunMarkEnv+"="+r.link.ID)
+	if marked := proxyRunLink(); marked == "" {
+		startDir, err := resolvedDirectory("")
+		if err != nil {
+			utils.HandleError(err)
+		}
+		agentEnv = append(agentEnv, proxyRunStartDirEnv+"="+startDir, proxyRunStartLinkEnv+"="+r.link.ID)
+	} else if marked != r.link.ID {
+		base = withoutLinkEnv(base, marked)
+	}
 	return proxy.RunEnv{
 		Base:     base,
-		AgentEnv: append(append([]string{"HTTPS_PROXY=" + r.proxyURL, "HTTP_PROXY=" + r.proxyURL}, r.entries...), proxyRunMarkEnv+"="+r.link.ID),
+		AgentEnv: agentEnv,
 		CAFiles:  files,
 		Config:   r.policy,
 	}.Environ()
+}
+
+// withoutLinkEnv is base without the placeholders the env file of link sets, so a command
+// moved to another link inside a run gets none of the placeholders of the link it was
+// started with, which the proxy refuses on any other link.
+func withoutLinkEnv(base []string, link string) []string {
+	data, err := os.ReadFile(proxy.LinkEnvPath(link))
+	if err != nil {
+		return base
+	}
+	var names []string
+	for _, entry := range proxy.ParseAgentEnv(string(data)) {
+		if name, _, _ := strings.Cut(entry, "="); !slices.Contains(proxyEnvNames, name) {
+			names = append(names, name)
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(base), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return slices.Contains(names, name)
+	})
 }
 
 // resolveProxyLink finds the link a process gets, in this order: --link, --global, the
@@ -304,8 +334,9 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 		entry, _ := state.FindConfig(link.Config)
 		return state, link, entry
 	}
-	// Inside a proxy run the link is the run's own. Another one, or a directory whose
-	// link may not exist yet, is refused, so a tool cannot move itself to other secrets.
+	// Inside a proxy run the link is the run's own: its start link, or the link of a
+	// folder under the folder it started in. Another one, or a directory whose link may
+	// not exist yet, is refused, so a tool cannot move itself to other secrets.
 	if marked := proxyRunLink(); marked != "" {
 		id, _ := cmd.Flags().GetString("link")
 		useGlobal, _ := cmd.Flags().GetBool("global")
@@ -321,6 +352,11 @@ func findProxyLink(cmd *cobra.Command) (*proxy.ProxyState, *proxy.LinkEntry, *pr
 		}
 		if other != "" {
 			utils.HandleError(notInsideProxyRun(hintCommand(cmd) + other))
+		}
+		if !cmd.Flags().Changed("link") && !cmd.Flags().Changed("global") {
+			if link, ok := runFolderLink(state); ok {
+				return found(link)
+			}
 		}
 		link, ok := state.FindLink(marked)
 		if !ok {
