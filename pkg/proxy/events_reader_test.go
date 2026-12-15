@@ -115,3 +115,41 @@ func TestStreamEventsFollowsThroughARotation(t *testing.T) {
 		}
 	}
 }
+
+func TestOverProtectionBudgetReadsTheConfigsLastEvent(t *testing.T) {
+	useTempHome(t)
+	notAdded := func(run, config, reason string) string {
+		return fmt.Sprintf(`{"v":1,"seq":1,"run":%q,"type":"config_not_added","config":%q,"reason":%q}`, run, config, reason)
+	}
+	added := func(run, config string) string {
+		return fmt.Sprintf(`{"v":1,"seq":1,"run":%q,"type":"config_added","config":%q}`, run, config)
+	}
+	budget := `response protection failed for its 1 values, the largest "BIG" (1048576 value bytes): session credential protection matcher budget exhausted; restart the proxy`
+	lines := []string{
+		notAdded("r_a", "cfg-old", budget),
+		notAdded("r_b", "cfg-big", budget),
+		notAdded("r_b", "cfg-file", "policy file does not load"),
+		notAdded("r_b", "cfg-fixed", budget),
+		added("r_b", "cfg-fixed"),
+		notAdded("r_b", "cfg-now-file", budget),
+		notAdded("r_b", "cfg-now-file", "policy file does not load"),
+	}
+	if err := WriteFileAtomic(EventsPath(), []byte(strings.Join(lines, "\n")+"\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		config string
+		want   bool
+	}{
+		{"cfg-big", true},
+		{"cfg-old", false},      // left out by an earlier run
+		{"cfg-file", false},     // left out for another reason
+		{"cfg-fixed", false},    // served since
+		{"cfg-now-file", false}, // left out for another reason since
+		{"cfg-unknown", false},  // no event at all
+	} {
+		if got := OverProtectionBudget("r_b", c.config); got != c.want {
+			t.Errorf("OverProtectionBudget(r_b, %s) = %v, want %v", c.config, got, c.want)
+		}
+	}
+}

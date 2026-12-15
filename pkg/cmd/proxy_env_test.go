@@ -643,3 +643,19 @@ func TestProxyEnvDockerFormatRefusesALineBreak(t *testing.T) {
 		t.Fatalf("proxy env --format docker exited %d, printed %q: %s", run.code, run.stdout, run.stderr)
 	}
 }
+
+// A config whose values do not fit in what the proxy can protect in one session is not
+// served, and proxy env says why, with the exit code of any config not served.
+func TestProxyEnvSaysWhenAConfigIsTooLargeToProtect(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"SERVICE_ACCOUNT": strings.Repeat("k", 1<<20)})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	run := runCLI(t, home, "proxy", "env", "--format", "env")
+	if run.code != 1 || !strings.Contains(run.stderr, "The proxy is not serving web/dev because its secrets are larger than the proxy can protect in one session. Use a config with fewer or smaller secrets.") {
+		t.Fatalf("env exited %d: %s%s", run.code, run.stdout, run.stderr)
+	}
+}

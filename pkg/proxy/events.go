@@ -29,6 +29,8 @@ const (
 	// eventConfigNotAdded is a config the proxy cannot serve, such as one whose
 	// policy file does not load.
 	eventConfigNotAdded = "config_not_added"
+	// eventConfigAdded is a config the proxy has started to serve.
+	eventConfigAdded = "config_added"
 	// eventRefreshFailed is a config that keeps serving what it had, because what it
 	// would serve now cannot be loaded.
 	eventRefreshFailed = "refresh_failed"

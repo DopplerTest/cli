@@ -143,6 +143,8 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 	switch {
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, errLinkEnvOtherConfig):
 		utils.HandleError(fmt.Errorf("The proxy has not loaded %s yet. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
+	case errors.Is(err, errConfigNotServed) && proxy.OverProtectionBudget(info.Run, entry.ID):
+		utils.HandleError(fmt.Errorf("The proxy is not serving %s because its secrets are larger than the proxy can protect in one session. Use a config with fewer or smaller secrets. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
 	case errors.Is(err, errConfigNotServed):
 		utils.HandleError(fmt.Errorf("The proxy is not serving %s. Check the proxy log: %s", entry.Label(), proxy.LogPath()))
 	case err != nil:

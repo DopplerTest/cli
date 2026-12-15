@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -169,4 +170,49 @@ func writeEvents(data []byte, run string, out io.Writer) []byte {
 	}
 	w.Flush()
 	return append([]byte(nil), rest...)
+}
+
+// protectionBudgetReason is part of the library's reason for a config whose values do
+// not fit in what the proxy can protect in one session. The library gives that case no
+// code of its own, so this text is what tells it apart.
+const protectionBudgetReason = "session credential protection"
+
+// OverProtectionBudget reports whether the proxy of run left config out because its
+// values did not fit in what the proxy can protect in one session: the last
+// config_not_added event of run for config says so, and no config_added came after it.
+func OverProtectionBudget(run, config string) bool {
+	quoted, err := json.Marshal(config)
+	if err != nil {
+		return false
+	}
+	needle := append([]byte(`"config":`), quoted...)
+	files := eventFiles()
+	for i := len(files) - 1; i >= 0; i-- {
+		data, err := os.ReadFile(files[i])
+		if err != nil {
+			continue
+		}
+		lines := bytes.Split(bytes.TrimRight(data, "\n"), []byte("\n"))
+		for j := len(lines) - 1; j >= 0; j-- {
+			if !bytes.Contains(lines[j], needle) {
+				continue
+			}
+			var ev struct {
+				Run    string `json:"run"`
+				Type   string `json:"type"`
+				Config string `json:"config"`
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(lines[j], &ev) != nil || ev.Run != run || ev.Config != config {
+				continue
+			}
+			switch ev.Type {
+			case eventConfigAdded:
+				return false
+			case eventConfigNotAdded:
+				return strings.Contains(ev.Reason, protectionBudgetReason)
+			}
+		}
+	}
+	return false
 }
