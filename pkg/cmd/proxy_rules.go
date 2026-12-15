@@ -270,13 +270,13 @@ type proxyGrantView struct {
 
 var proxyRulesAllowOnceCmd = &cobra.Command{
 	Use:   "allow-once <config> <secret>",
-	Short: "Allow a secret to a host for the requests of one task",
-	Long: `Write an Allow Once grant: the running proxy allows the secret to the host from its
-first use until the first quiet gap, with a hard cap. A grant that is not used
-lapses after --expires-in, and a grant never outlives the proxy run it was made
-for. It allows only the requests of --link, the link of the binding_denied event
-it approves. Remove it with rules remove --grant when the proxy reports
-grant_ended.`,
+	Short: "Allow a secret to a host for one request",
+	Long: `Write an Allow Once grant: the running proxy allows the secret to the host for one
+request, and the grant ends when that request is sent. The next request is refused
+and asks again. A grant that is not used lapses after --expires-in, and a grant
+never outlives the proxy run it was made for. It allows only a request of --link,
+the link of the binding_denied event it approves. Remove it with rules remove
+--grant when the proxy reports grant_ended.`,
 	Example: `doppler proxy rules allow-once web/dev VERCEL_TOKEN --host api.vercel.com --method POST --link lnk_4c1d9e02`,
 	Args:    cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
@@ -355,7 +355,7 @@ func init() {
 	_ = proxyRulesDenyCmd.MarkFlagRequired("host")
 	proxyRulesRemoveCmd.Flags().Bool("denied", false, "take the host, or only the --method methods, off the secret's deny list")
 	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("host")
-	proxyRulesAllowOnceCmd.Flags().String("link", "", "the link whose requests the grant allows, by ID")
+	proxyRulesAllowOnceCmd.Flags().String("link", "", "the link whose request the grant allows, by ID")
 	_ = proxyRulesAllowOnceCmd.MarkFlagRequired("link")
 	proxyRulesRemoveCmd.Flags().String("grant", "", "the ID of an Allow Once grant to remove, in place of --host")
 	proxyRulesAllowOnceCmd.Flags().String("grant", "", "an ID for the grant (default a new one)")

@@ -332,8 +332,7 @@ func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
 }
 
 // AddGrant adds an Allow Once grant for secret: a once-rule that the running proxy of
-// rule.Run honors for the requests of one task, starting at its first use, or not at
-// all after rule.Expires.
+// rule.Run honors for one request, or not at all after rule.Expires.
 func AddGrant(configID, secret string, rule agentproxy.Rule) error {
 	if !rule.Once || rule.Grant == "" || rule.Run == "" || rule.Link == "" || rule.Expires.IsZero() {
 		return errors.New("a grant needs once, expires, grant, run and link")
