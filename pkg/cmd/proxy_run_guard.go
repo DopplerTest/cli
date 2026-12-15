@@ -18,10 +18,12 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/DopplerHQ/cli/pkg/http"
+	"github.com/DopplerHQ/cli/pkg/proxy"
 	"github.com/DopplerHQ/cli/pkg/utils"
 	"github.com/spf13/cobra"
 )
@@ -40,9 +42,18 @@ import (
 // never refused.
 const proxyRunMarkEnv = "DOPPLER_PROXY_LINK"
 
+// proxyRunStartDirEnv and proxyRunStartLinkEnv hold the folder the outermost proxy run
+// started in and the link it got. Inside the run, a command run in a linked folder under
+// that start folder gets that folder's link, and a command run anywhere else gets the
+// start link, see runFolderLink.
+const (
+	proxyRunStartDirEnv  = "DOPPLER_PROXY_START_DIR"
+	proxyRunStartLinkEnv = "DOPPLER_PROXY_START_LINK"
+)
+
 // proxyCommandsInsideRun are the proxy commands that only read the proxy's own files,
 // which the CLI still runs inside a proxy run. proxy env, proxy run and proxy notes
-// serve the run's own link only, see findProxyLink. Every other proxy command is
+// serve the run's own links only, see findProxyLink. Every other proxy command is
 // refused, so a new one is refused until it is added here. proxy configs names reads
 // Doppler with the config's own token, so it is refused too.
 var proxyCommandsInsideRun = []string{"configs list", "env", "events", "links", "notes", "policy get", "run", "settings get", "status"}
@@ -55,6 +66,53 @@ var loginCommandsRefusedInsideRun = []string{"login", "logout", "setup"}
 // mark is read even with --no-read-env.
 func proxyRunLink() string {
 	return os.Getenv(proxyRunMarkEnv)
+}
+
+// runFolderLink is the link proxy env, proxy run and proxy notes serve inside a run
+// when no flag names one: the link of the deepest linked folder that holds the current
+// directory, when that folder is under the run's start folder, or else the run's start
+// link. It returns false for a run that has no start folder.
+func runFolderLink(state *proxy.ProxyState) (*proxy.LinkEntry, bool) {
+	startDir, startLink := os.Getenv(proxyRunStartDirEnv), os.Getenv(proxyRunStartLinkEnv)
+	if startDir == "" || startLink == "" {
+		return nil, false
+	}
+	if dir, err := resolvedDirectory(""); err == nil {
+		if link, ok := state.LinkFor(dir); ok && underStartDir(startDir, link.Dir) {
+			return link, true
+		}
+	}
+	link, ok := state.FindLink(startLink)
+	if !ok {
+		utils.HandleError(fmt.Errorf("there is no link %s", startLink))
+	}
+	return link, true
+}
+
+// runFolders are the links of the folders under the start folder of the run, or of the
+// current directory outside a run, in folder order.
+func runFolders(state *proxy.ProxyState) []proxy.LinkEntry {
+	startDir := os.Getenv(proxyRunStartDirEnv)
+	if proxyRunLink() == "" {
+		startDir, _ = resolvedDirectory("")
+	}
+	var folders []proxy.LinkEntry
+	if startDir == "" {
+		return folders
+	}
+	for _, link := range state.Links {
+		if underStartDir(startDir, link.Dir) {
+			folders = append(folders, link)
+		}
+	}
+	slices.SortFunc(folders, func(a, b proxy.LinkEntry) int { return strings.Compare(a.Dir, b.Dir) })
+	return folders
+}
+
+// underStartDir reports whether dir is a folder inside startDir and not startDir itself,
+// whose link is the run's start link or the one a flag chose.
+func underStartDir(startDir, dir string) bool {
+	return dir != "" && filepath.Clean(dir) != filepath.Clean(startDir) && proxy.DirHolds(startDir, dir)
 }
 
 // refuseInsideProxyRun stops cmd when this CLI runs inside a proxy run and cmd is one

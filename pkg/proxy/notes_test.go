@@ -27,7 +27,7 @@ func notesFixture() *ProxyConfig {
 // notesText renders the notes as one line, so where the prose wraps does not decide
 // what a test finds in it.
 func notesText(cfg *ProxyConfig) string {
-	return strings.Join(strings.Fields(RenderAgentNotes(cfg, false)), " ")
+	return strings.Join(strings.Fields(RenderAgentNotes(cfg, false, nil, "doppler")), " ")
 }
 
 func TestAgentNotesSayWhatTheAgentNeeds(t *testing.T) {
@@ -148,7 +148,7 @@ func TestAgentNotesSayWhatHappensToAnUpgrade(t *testing.T) {
 		{false, []string{"is refused", "Say which service needs it"}, []string{"is allowed"}},
 		{true, []string{"is allowed", "works in the request that opens it", "is not replaced"}, []string{"refused"}},
 	} {
-		n := strings.Join(strings.Fields(RenderAgentNotes(notesFixture(), c.allow)), " ")
+		n := strings.Join(strings.Fields(RenderAgentNotes(notesFixture(), c.allow, nil, "doppler")), " ")
 		about := sentencesAbout(n, "upgraded connection")
 		if about == "" || strings.Contains(n, "{{") {
 			t.Fatalf("allow %v: the notes say nothing of an upgraded connection\n%s", c.allow, n)
@@ -173,5 +173,33 @@ func TestAgentNotesWithNoBindings(t *testing.T) {
 	}
 	if strings.Contains(n, "anthropic") {
 		t.Fatal("still must not name passthrough hosts")
+	}
+}
+
+// The linked folders under the run's start folder are listed with their configs and
+// hosts, with the one way to give a command a folder's secrets. With none, the notes
+// have no such section.
+func TestAgentNotesListTheRunsLinkedFolders(t *testing.T) {
+	folders := []NotesFolder{
+		{Dir: "/src/server/tokens-server", Label: "tokens/dev", Policy: &ProxyConfig{Bindings: map[string][]agentproxy.Rule{"VAULT_KEY": {{Host: "vault.example.com"}}}}},
+		{Dir: "/src/server/worker", Label: "worker/dev", Policy: &ProxyConfig{}},
+	}
+	n := strings.Join(strings.Fields(RenderAgentNotes(notesFixture(), false, folders, "doppler-agent")), " ")
+	for _, want := range []string{
+		"## Folders with their own secrets",
+		"- /src/server/tokens-server (tokens/dev) - VAULT_KEY: vault.example.com",
+		"- /src/server/worker (worker/dev) - No secret has an allowed destination yet.",
+		"through `doppler-agent proxy run -- <command>`",
+		"without it gets your secrets, not the folder's",
+	} {
+		if !strings.Contains(n, want) {
+			t.Errorf("notes should contain %q\n%s", want, n)
+		}
+	}
+	if strings.Index(n, "## Folders") < strings.Index(n, "STRIPE_KEY: api.stripe.com") || strings.Index(n, "## Folders") > strings.Index(n, "## When a request is refused") {
+		t.Error("the folders should come after the bindings and before refusals")
+	}
+	if n := notesText(notesFixture()); strings.Contains(n, "Folders") || strings.Contains(n, "{{") {
+		t.Errorf("with no folders, the notes should have no folders section:\n%s", n)
 	}
 }

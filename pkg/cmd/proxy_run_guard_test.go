@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -278,4 +279,147 @@ func filesUnder(t *testing.T, root string) map[string]string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+// Inside a run, proxy run in a linked folder under the folder the run started in gives
+// its command that folder's link and placeholders, in place of the start link's. Any
+// other folder gets the start link.
+func TestInsideAProxyRunAFolderUnderTheStartGetsItsOwnLink(t *testing.T) {
+	home, apiURL, _, _ := runningProxy(t)
+	if run := addConfig(t, home, apiURL, "web", "prd"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	start := linkedDir(t, "server")
+	nested := filepath.Join(start, "tokens-server")
+	plain := filepath.Join(start, "docs")
+	outside := linkedDir(t, "elsewhere")
+	for _, dir := range []string{nested, plain} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	startLink := linkJSON(t, home, "proxy", "link", "web/dev", "--dir", start)
+	nestedLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", nested)
+	outsideLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", outside)
+	for _, id := range []string{startLink.ID, nestedLink.ID, outsideLink.ID} {
+		waitForEnvFile(t, id, "GITHUB_TOKEN=")
+	}
+
+	// The outer run marks its command with the folder and link it started with.
+	out := filepath.Join(t.TempDir(), "env")
+	script := `printf '%s\n%s\n' "$` + proxyRunStartDirEnv + `" "$` + proxyRunStartLinkEnv + `" > "$0"`
+	if run := runCLIIn(t, home, start, nil, "proxy", "run", "--no-ca-trust", "--", "sh", "-c", script, out); run.code != 0 {
+		t.Fatalf("proxy run exited %d: %s", run.code, run.stderr)
+	}
+	if got, _ := os.ReadFile(out); string(got) != start+"\n"+startLink.ID+"\n" {
+		t.Fatalf("the command was given %q, want the start folder and link", got)
+	}
+
+	tokenOf := func(id string) string {
+		link, _ := readState(t, home).FindLink(id)
+		return link.Token
+	}
+	outer := map[string]string{}
+	for _, entry := range proxy.ParseAgentEnv(waitForEnvFile(t, startLink.ID, "GITHUB_TOKEN=")) {
+		name, value, _ := strings.Cut(entry, "=")
+		outer[name] = value
+	}
+	inRun := []string{
+		proxyRunMarkEnv + "=" + startLink.ID,
+		proxyRunStartDirEnv + "=" + start,
+		proxyRunStartLinkEnv + "=" + startLink.ID,
+		"GITHUB_TOKEN=" + outer["GITHUB_TOKEN"],
+		"DOPPLER_TOKEN=" + outer["DOPPLER_TOKEN"],
+	}
+	for _, tc := range []struct {
+		name, dir string
+		env       []string
+		want      proxyLinkDetailView
+	}{
+		{"the start folder", start, inRun, startLink},
+		{"a folder under the start with no link", plain, inRun, startLink},
+		{"a linked folder under the start", nested, inRun, nestedLink},
+		{"a folder inside a linked folder under the start", nested, inRun, nestedLink},
+		{"a linked folder outside the start", outside, inRun, startLink},
+		{"the start folder from a command moved to the nested link", start, append(slices.Clone(inRun), proxyRunMarkEnv+"="+nestedLink.ID), startLink},
+		{"a linked folder under the start, for a run with no start folder", nested, inRun[:1], startLink},
+	} {
+		if tc.name == "a folder inside a linked folder under the start" {
+			tc.dir = filepath.Join(nested, "src")
+			if err := os.MkdirAll(tc.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out := filepath.Join(t.TempDir(), "env")
+		run := runCLIIn(t, home, tc.dir, tc.env, "proxy", "run", "--no-ca-trust", "--", "sh", "-c",
+			`printf '%s\n%s\n%s\n' "$`+proxyRunMarkEnv+`" "$GITHUB_TOKEN" "$HTTPS_PROXY" > "$0"`, out)
+		if run.code != 0 {
+			t.Fatalf("%s: proxy run exited %d: %s", tc.name, run.code, run.stderr)
+		}
+		got, _ := os.ReadFile(out)
+		lines := strings.Split(string(got), "\n")
+		want := map[string]string{}
+		for _, entry := range proxy.ParseAgentEnv(waitForEnvFile(t, tc.want.ID, "GITHUB_TOKEN=")) {
+			name, value, _ := strings.Cut(entry, "=")
+			want[name] = value
+		}
+		if len(lines) < 3 || lines[0] != tc.want.ID || lines[1] != want["GITHUB_TOKEN"] || !strings.Contains(lines[2], ":"+tokenOf(tc.want.ID)+"@") {
+			t.Errorf("%s: the command got %q, want link %s with its GITHUB_TOKEN placeholder", tc.name, got, tc.want.ID)
+		}
+	}
+
+	// A folder outside the start keeps today's refusal of --dir and --link.
+	run := runCLIIn(t, home, start, inRun, "proxy", "run", "--no-ca-trust", "--dir", outside, "--", "true")
+	if run.code != 1 || !strings.Contains(run.stderr, "proxy run --dir "+outside+"` "+notAvailable) {
+		t.Errorf("proxy run --dir outside the start: exit %d, stderr %q, want the refusal", run.code, run.stderr)
+	}
+	run = runCLIIn(t, home, start, inRun, "proxy", "run", "--no-ca-trust", "--link", outsideLink.ID, "--", "true")
+	if run.code != 1 || !strings.Contains(run.stderr, "proxy run --link "+outsideLink.ID+"` "+notAvailable) {
+		t.Errorf("proxy run --link outside the start: exit %d, stderr %q, want the refusal", run.code, run.stderr)
+	}
+}
+
+// A command moved to another link inside a run gets none of the start link's
+// placeholders, which the proxy refuses on any other link.
+func TestInsideAProxyRunACommandMovedToAFolderLinkLosesTheStartPlaceholders(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev", "STRIPE_KEY": "sk_dev"})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{"GITHUB_TOKEN": "ghp_prd"})
+	home := t.TempDir()
+	for _, config := range []string{"dev", "prd"} {
+		if run := addConfig(t, home, server.URL, "web", config); run.code != 0 {
+			t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+		}
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	start := linkedDir(t, "server")
+	nested := filepath.Join(start, "tokens-server")
+	if err := os.Mkdir(nested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	startLink := linkJSON(t, home, "proxy", "link", "web/dev", "--dir", start)
+	nestedLink := linkJSON(t, home, "proxy", "link", "web/prd", "--dir", nested)
+	outer := map[string]string{}
+	for _, entry := range proxy.ParseAgentEnv(waitForEnvFile(t, startLink.ID, "STRIPE_KEY=")) {
+		name, value, _ := strings.Cut(entry, "=")
+		outer[name] = value
+	}
+	waitForEnvFile(t, nestedLink.ID, "GITHUB_TOKEN=")
+	inRun := []string{
+		proxyRunMarkEnv + "=" + startLink.ID,
+		proxyRunStartDirEnv + "=" + start,
+		proxyRunStartLinkEnv + "=" + startLink.ID,
+		"STRIPE_KEY=" + outer["STRIPE_KEY"],
+		"MY_OWN=kept",
+	}
+	run := runCLIIn(t, home, nested, inRun, "proxy", "env", "--format", "json")
+	if run.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", run.code, run.stderr)
+	}
+	if strings.Contains(run.stdout, outer["STRIPE_KEY"]) {
+		t.Errorf("proxy env in the nested folder kept the start link's STRIPE_KEY:\n%s", run.stdout)
+	}
+	if run := runCLIIn(t, home, nested, inRun, "proxy", "env"); !strings.Contains(run.stdout, "unset STRIPE_KEY\n") || strings.Contains(run.stdout, "unset MY_OWN") {
+		t.Errorf("proxy env in the nested folder does not unset only the start link's placeholders:\n%s", run.stdout)
+	}
 }
