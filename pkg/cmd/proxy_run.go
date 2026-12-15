@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -52,6 +53,9 @@ run unless --no-ca-trust is given.`,
 		trustProxyCA(agentproxy.CACertPath(proxy.Root()), noCATrust)
 
 		child, err := utils.RunCommandAsJob(args, env, os.Stdin, os.Stdout, os.Stderr)
+		if errors.Is(err, syscall.E2BIG) {
+			utils.HandleError(err, fmt.Sprintf("The placeholders of %s do not fit in the command's environment. Use a config with fewer secrets", run.entry.Label()))
+		}
 		if err != nil {
 			utils.HandleError(err, "unable to start the command")
 		}

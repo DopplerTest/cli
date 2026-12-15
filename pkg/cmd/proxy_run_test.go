@@ -22,6 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/DopplerHQ/cli/pkg/proxy"
 )
 
 func TestProxyRunStartsTheCommandWithTheProxyEnv(t *testing.T) {
@@ -55,6 +57,26 @@ func TestProxyRunStartsTheCommandWithTheProxyEnv(t *testing.T) {
 	}
 	if token := got["DOPPLER_TOKEN"]; !strings.HasPrefix(token, "dp.mask.") {
 		t.Errorf("the command was given DOPPLER_TOKEN=%q, want the service token's placeholder and never the user's login", token)
+	}
+}
+
+// A config whose placeholders are more than the system lets a command's environment
+// hold is refused with a message that says so, in place of the raw exec error.
+func TestProxyRunSaysWhenThePlaceholdersDoNotFit(t *testing.T) {
+	home, _, link, _ := runningProxy(t)
+	env, err := os.ReadFile(proxy.LinkEnvPath(link.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4 MiB is over the whole limit on macOS and over the one-variable limit on Linux.
+	big := string(env) + "BIG_SECRET='" + strings.Repeat("a", 4<<20) + "'\n"
+	if err := proxy.WriteFileAtomic(proxy.LinkEnvPath(link.ID), []byte(big)); err != nil {
+		t.Fatal(err)
+	}
+	run := runCLIIn(t, home, home, nil, "proxy", "run", "--no-ca-trust", "--", "true")
+	want := "The placeholders of web/dev do not fit in the command's environment. Use a config with fewer secrets"
+	if run.code != 1 || !strings.Contains(run.stderr, want) || !strings.Contains(run.stderr, "argument list too long") {
+		t.Fatalf("proxy run exited %d, stderr %q, want exit 1 and %q", run.code, run.stderr, want)
 	}
 }
 
