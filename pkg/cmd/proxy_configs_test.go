@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -62,6 +63,8 @@ type fakeConfig struct {
 	tokens  []string
 	// slugs are the slugs of tokens, in the same order.
 	slugs []string
+	// tokenSlug, when set, is the slug of each token minted in place of one made from id.
+	tokenSlug string
 }
 
 // serviceToken is the config and slug of a service token that is not revoked.
@@ -188,6 +191,9 @@ func (f *fakeDoppler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slug := "tok-" + c.id
 		if len(c.tokens) > 1 {
 			slug += fmt.Sprintf("-%d", len(c.tokens))
+		}
+		if c.tokenSlug != "" {
+			slug = c.tokenSlug
 		}
 		c.slugs = append(c.slugs, slug)
 		f.minted = append(f.minted, slug)
@@ -527,6 +533,66 @@ func TestConfigsAddRevokesTheTokenWhenItCannotFinish(t *testing.T) {
 	}
 	if _, err := os.Stat(proxy.CleanupTokenPath("tok-cfg-web-dev")); !os.IsNotExist(err) {
 		t.Fatalf("the revoked token is still kept: %v", err)
+	}
+}
+
+// A config ID or token slug from Doppler that would name a path outside its folder is
+// refused before anything is written there.
+func TestConfigsAddRefusesASlugThatIsNotAName(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "../x", map[string]string{})
+	api.add("web", "prd", "cfg-web-prd", map[string]string{}).tokenSlug = "../x"
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// configs/../x and cleanup/../x are both proxy/x. A folder there holds a file of the
+	// user's, which a write through either slug would overwrite or add to.
+	outside := filepath.Join(proxy.Root(), "x")
+	if err := proxy.WriteFileAtomic(filepath.Join(outside, "token"), []byte("mine")); err != nil {
+		t.Fatal(err)
+	}
+	// The lock file a command takes is left out.
+	proxyFiles := func() map[string]string {
+		files := filesUnder(t, proxy.Root())
+		delete(files, filepath.Join(proxy.Root(), "proxy.yaml.lock"))
+		return files
+	}
+	before := proxyFiles()
+
+	// --json prints the error as JSON, so its quotes are escaped.
+	run := addConfig(t, home, server.URL, "web", "dev")
+	if want := `Doppler returned the ID \"../x\" for web/dev, which is not a valid config ID`; run.code != 1 || !strings.Contains(run.stderr, want) {
+		t.Fatalf("configs add with a config ID of ../x: exit %d, stderr %q, want %q", run.code, run.stderr, want)
+	}
+	api.settle()
+	if len(api.tokenRequests) != 0 {
+		t.Fatalf("configs add with a config ID of ../x minted %d tokens", len(api.tokenRequests))
+	}
+	if after := proxyFiles(); !maps.Equal(after, before) {
+		t.Errorf("configs add with a config ID of ../x changed the proxy's files:\nbefore %v\nafter  %v", before, after)
+	}
+
+	// The token is moved aside and the file put back, so a token copy written to the
+	// cleanup slug and then removed is seen.
+	if err := os.RemoveAll(outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.WriteFileAtomic(outside, []byte("mine")); err != nil {
+		t.Fatal(err)
+	}
+	before = proxyFiles()
+	run = addConfig(t, home, server.URL, "web", "prd")
+	if want := `Doppler returned the slug \"../x\" for the service token, which is not a valid token slug`; run.code != 1 || !strings.Contains(run.stderr, want) {
+		t.Fatalf("configs add with a token slug of ../x: exit %d, stderr %q, want %q", run.code, run.stderr, want)
+	}
+	api.settle()
+	if !slices.Equal(api.revoked, []string{"../x"}) {
+		t.Errorf("revoked %v, want the token minted with the slug ../x", api.revoked)
+	}
+	if after := proxyFiles(); !maps.Equal(after, before) {
+		t.Errorf("configs add with a token slug of ../x changed the proxy's files:\nbefore %v\nafter  %v", before, after)
+	}
+	if state := readState(t, home); len(state.Configs) != 0 || len(state.Cleanup) != 0 {
+		t.Fatalf("state after the refused adds: %+v", state)
 	}
 }
 

@@ -199,6 +199,9 @@ func addProxyConfig(localConfig models.ScopedOptions, unbound string) (*proxy.Pr
 	if info.Slug == "" {
 		return nil, nil, fmt.Errorf("Doppler returned no ID for %s/%s", project, config)
 	}
+	if !proxy.ValidSlug(info.Slug) {
+		return nil, nil, fmt.Errorf("Doppler returned the ID %q for %s/%s, which is not a valid config ID", info.Slug, project, config)
+	}
 	state, err := proxy.LoadState()
 	if err != nil {
 		return nil, nil, err

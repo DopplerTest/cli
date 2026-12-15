@@ -84,6 +84,12 @@ type CleanupEntry struct {
 	TokenFile     string `yaml:"token_file,omitempty" json:"-"`
 }
 
+// ValidSlug reports whether slug, a config ID or a service token's slug, can name a
+// file or folder of the proxy. A slug from Doppler is checked before it becomes a path.
+func ValidSlug(slug string) bool {
+	return slug != "" && !strings.ContainsAny(slug, `/\`) && slug != "." && slug != ".."
+}
+
 // CleanupTokenPath is where the token of a cleanup record is kept until it is revoked.
 func CleanupTokenPath(tokenSlug string) string {
 	return filepath.Join(Root(), "cleanup", tokenSlug)
@@ -198,7 +204,7 @@ func (s *ProxyState) validate() error {
 	}
 	configs := map[string]bool{}
 	for _, c := range s.Configs {
-		if c.ID == "" || strings.ContainsAny(c.ID, `/\`) || c.ID == "." || c.ID == ".." {
+		if !ValidSlug(c.ID) {
 			return fmt.Errorf("config ID %q is not valid", c.ID)
 		}
 		if configs[c.ID] {
@@ -207,7 +213,7 @@ func (s *ProxyState) validate() error {
 		configs[c.ID] = true
 	}
 	for _, c := range s.Cleanup {
-		if c.TokenSlug == "" || strings.ContainsAny(c.TokenSlug, `/\`) || c.TokenSlug == "." || c.TokenSlug == ".." {
+		if !ValidSlug(c.TokenSlug) {
 			return fmt.Errorf("cleanup token slug %q is not valid", c.TokenSlug)
 		}
 	}

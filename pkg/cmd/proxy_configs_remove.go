@@ -319,6 +319,9 @@ func (l proxyLogin) revokeMinted(minted proxy.CleanupEntry, token string, kept *
 // keptForCleanup is rec with a copy of its token, which a revoke from outside the
 // token's workplace needs. token must be the token that rec's slug names.
 func keptForCleanup(rec proxy.CleanupEntry, token []byte) (proxy.CleanupEntry, error) {
+	if !proxy.ValidSlug(rec.TokenSlug) {
+		return rec, fmt.Errorf("Doppler returned the slug %q for the service token, which is not a valid token slug", rec.TokenSlug)
+	}
 	kept := rec
 	kept.TokenFile = proxy.CleanupTokenPath(rec.TokenSlug)
 	return kept, proxy.WriteFileAtomic(kept.TokenFile, token)
