@@ -33,7 +33,7 @@ import (
 // user, so it could run this CLI to go around the proxy. Under the mark the CLI refuses
 // to: it sends no Doppler token but the environment's DOPPLER_TOKEN, so not the user's
 // saved login, and it refuses the commands that change the proxy, move the tool to
-// another link, or change the user's login.
+// another link, or read or change the user's login.
 //
 // The mark is an environment variable, and a tool can remove it. It stops a tool that
 // reaches for the CLI after the proxy refuses a request. It is not a boundary: nothing
@@ -58,9 +58,9 @@ const (
 // Doppler with the config's own token, so it is refused too.
 var proxyCommandsInsideRun = []string{"configs list", "env", "events", "links", "notes", "policy get", "run", "settings get", "status"}
 
-// loginCommandsRefusedInsideRun, with their subcommands such as login revoke, change the
-// login and setup saved for the user's own terminal.
-var loginCommandsRefusedInsideRun = []string{"login", "logout", "setup"}
+// loginCommandsRefusedInsideRun, with their subcommands such as login revoke and
+// configure get, read or change the login and setup saved for the user's own terminal.
+var loginCommandsRefusedInsideRun = []string{"configure", "login", "logout", "setup"}
 
 // proxyRunLink is the ID of the link of the proxy run this CLI runs inside, or "". The
 // mark is read even with --no-read-env.
