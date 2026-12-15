@@ -175,6 +175,9 @@ jobs:
     - name: Create user bin directory
       shell: bash
       run: mkdir -p $HOME/bin
+    - name: Install unzip
+      shell: bash
+      run: command -v unzip || choco install unzip --no-progress -y
     - name: Install CLI
       shell: bash
       run: ./scripts/install.sh --debug --install-path $HOME/bin
