@@ -76,6 +76,12 @@ HTTPS: use HTTPS remotes, and give git the token for that one command, for examp
 first so that git does not read from, or save into, a credential store the user has
 set up. Nothing is saved this way.
 
+A request body over 1 MiB is refused too, so a large upload such as `git push` over
+HTTPS or a package publish can fail. Splitting the upload does not help when the tool
+decides the size of the body. Tell the user which host the upload goes to, since only
+they can change how the proxy handles that host in the Doppler Agent Proxy app, and do
+not try to change it yourself.
+
 The Doppler CLI refuses some commands in this session: those that change the proxy,
 the rules for your secrets or the link you run under, and those that log in, log out
 or set up the CLI. When it says a command is not available inside a proxy run, ask
