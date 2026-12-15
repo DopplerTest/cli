@@ -151,7 +151,9 @@ func prepareProxyRun(cmd *cobra.Command) proxyRun {
 	var entries []string
 	for _, e := range proxy.ParseAgentEnv(string(data)) {
 		name, _, _ := strings.Cut(e, "=")
-		if !slices.Contains(proxyEnvNames, name) {
+		// proxy env prints each name for eval as it is, so a name a hand edit left in
+		// the file that is not a variable name could carry shell text.
+		if proxy.ValidSecretName(name) && !slices.Contains(proxyEnvNames, name) {
 			entries = append(entries, e)
 		}
 	}

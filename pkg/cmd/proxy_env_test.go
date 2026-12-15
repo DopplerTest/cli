@@ -634,6 +634,52 @@ func TestProxyEnvFormatUnsetsTheTokenTheRunLeavesOut(t *testing.T) {
 	}
 }
 
+// An entry of the env file whose name is not a variable name, as a hand edit can leave,
+// is not printed, so eval runs no shell text from it.
+func TestProxyEnvSkipsANameThatIsNotAVariableName(t *testing.T) {
+	api, server := newFakeDoppler(t)
+	api.add("web", "dev", "cfg-web-dev", map[string]string{"GITHUB_TOKEN": "ghp_dev"})
+	home := t.TempDir()
+	if run := addConfig(t, home, server.URL, "web", "dev"); run.code != 0 {
+		t.Fatalf("configs add exited %d: %s", run.code, run.stderr)
+	}
+	startProxy(t, home, freeAddress(t), "--api-host", server.URL)
+	envPath := proxy.LinkEnvPath(readState(t, home).Links[0].ID)
+	var env []byte
+	waitUntil(t, "the link's env file", func() bool {
+		env, _ = os.ReadFile(envPath)
+		return strings.Contains(string(env), "\nGITHUB_TOKEN=")
+	})
+	edited := string(env) + "$(touch pwned)='x'\nA-B='y'\n1ST='z'\nHAND_ADDED='kept'\n"
+	if err := proxy.WriteFileAtomic(envPath, []byte(edited)); err != nil {
+		t.Fatal(err)
+	}
+	printed := runCLI(t, home, "proxy", "env")
+	if printed.code != 0 {
+		t.Fatalf("proxy env exited %d: %s", printed.code, printed.stderr)
+	}
+	for _, name := range []string{"$(touch pwned)", "A-B", "1ST"} {
+		if strings.Contains(printed.stdout, name) {
+			t.Errorf("proxy env printed the entry %s:\n%s", name, printed.stdout)
+		}
+	}
+	if !strings.Contains(printed.stdout, "export HAND_ADDED=kept\n") || !strings.Contains(printed.stdout, "export GITHUB_TOKEN=") {
+		t.Errorf("proxy env left out a valid name:\n%s", printed.stdout)
+	}
+	dir := t.TempDir()
+	child := exec.Command("sh", "-c", `eval "$1"`, "sh", printed.stdout)
+	child.Dir = dir
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("eval of proxy env failed: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pwned")); !os.IsNotExist(err) {
+		t.Error("eval of proxy env ran shell text from the env file")
+	}
+	if vars := proxyEnvJSON(t, home); vars["HAND_ADDED"] != "kept" || vars["A-B"] != "" {
+		t.Errorf("proxy env --format json gives %v", vars)
+	}
+}
+
 // docker --env-file reads one variable per line, so a value with a line break cannot
 // be written for it.
 func TestProxyEnvDockerFormatRefusesALineBreak(t *testing.T) {
