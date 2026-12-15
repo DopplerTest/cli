@@ -58,6 +58,10 @@ func TestAgentNotesSayWhatTheAgentNeeds(t *testing.T) {
 		"HTTPS remotes",                                            // a placeholder does not work with git over SSH
 		"git -c credential.helper= -c credential.helper='!f()",     // git over HTTPS with the token, for one command
 		"whichever variable holds the token",                       // the example names one variable only
+		"A request body over 1 MiB is refused",                     // so a large upload fails
+		"Splitting the upload does not help",                       // when the tool decides the body
+		"only they can change how the proxy handles that host",     // the user's remedy, in the app
+		"do not try to change it yourself",                         // the agent never changes the proxy
 	} {
 		if !strings.Contains(n, want) {
 			t.Errorf("notes should contain %q\n%s", want, n)
