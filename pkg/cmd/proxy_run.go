@@ -37,8 +37,11 @@ never passed on. In its place the command gets a placeholder for the config's
 read-only service token, which the proxy exchanges only toward the Doppler API, or
 the config's own secret named DOPPLER_TOKEN when it has one. DOPPLER_PROXY_LINK names
 the link. Inside the command, the CLI sends no Doppler token but that DOPPLER_TOKEN,
-and refuses the commands that change the proxy, the link or the login. Inside the
-command, proxy run in a linked directory under the directory it was started in gives
+and refuses the commands that change the proxy, the link or the login. This stops a
+tool that reaches for the CLI by mistake. A tool that runs as your user can still
+read the proxy's files, so run a tool you do not trust in a sandbox whose only way
+out is the proxy. Inside the command, proxy run in a linked directory under the
+directory it was started in gives
 its command that directory's link, and anywhere else the link it was started with,
 see proxy notes. On macOS,
 when run from a terminal, the proxy's CA is added to the login keychain on the first
