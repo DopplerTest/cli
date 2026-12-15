@@ -72,6 +72,37 @@ func LastRun() string {
 	return ""
 }
 
+// GrantEnded reports whether the proxy of run wrote a grant_ended event for grant to
+// events.jsonl or its rotated files.
+func GrantEnded(run, grant string) bool {
+	quoted, err := json.Marshal(grant)
+	if err != nil {
+		return false
+	}
+	needle := append([]byte(`"grant":`), quoted...)
+	files := eventFiles()
+	for i := len(files) - 1; i >= 0; i-- {
+		data, err := os.ReadFile(files[i])
+		if err != nil {
+			continue
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if !bytes.Contains(line, needle) {
+				continue
+			}
+			var ev struct {
+				Run   string `json:"run"`
+				Type  string `json:"type"`
+				Grant string `json:"grant"`
+			}
+			if json.Unmarshal(line, &ev) == nil && ev.Run == run && ev.Type == "grant_ended" && ev.Grant == grant {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // StreamEvents writes to out every event of run, from the rotated files and the live
 // one, one JSON line each. With follow it then writes each event added after that, of
 // any run, through rotations, until ctx ends. Only whole lines are written, and a line

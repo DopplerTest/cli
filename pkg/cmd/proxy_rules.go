@@ -276,7 +276,9 @@ request, and the grant ends when that request is sent. The next request is refus
 and asks again. A grant that is not used lapses after --expires-in, and a grant
 never outlives the proxy run it was made for. It allows only a request of --link,
 the link of the binding_denied event it approves. Remove it with rules remove
---grant when the proxy reports grant_ended.`,
+--grant when the proxy reports grant_ended. When the secret already has a grant
+for the same host, paths, methods and link that has not ended or lapsed, no new
+grant is written and that one is printed.`,
 	Example: `doppler proxy rules allow-once web/dev VERCEL_TOKEN --host api.vercel.com --method POST --link lnk_4c1d9e02`,
 	Args:    cobra.ExactArgs(2),
 	Run: func(cmd *cobra.Command, args []string) {
@@ -316,19 +318,20 @@ the link of the binding_denied event it approves. Remove it with rules remove
 		rule := ruleFromFlags(cmd)
 		rule.Once, rule.Grant, rule.Run, rule.Link = true, grant, info.Run, link.ID
 		rule.Expires = time.Now().UTC().Add(expiresIn).Truncate(time.Second)
-		if err := proxy.AddGrant(entry.ID, args[1], rule); err != nil {
+		rule, err = proxy.AddGrant(entry.ID, args[1], rule)
+		if err != nil {
 			utils.HandleError(err)
 		}
 		view := proxyGrantView{
 			Config: entry.ID, Label: entry.Label(), Secret: args[1], Host: rule.Host,
 			Paths: append([]string{}, rule.Paths...), Methods: append([]string{}, rule.Methods...),
-			Grant: grant, Expires: rule.Expires.Format(time.RFC3339), Run: info.Run, Link: link.ID,
+			Grant: rule.Grant, Expires: rule.Expires.Format(time.RFC3339), Run: info.Run, Link: link.ID,
 		}
 		if utils.OutputJSON {
 			printer.JSON(view)
 			return
 		}
-		utils.Print(fmt.Sprintf("Allowed %s to %s once (grant %s, unused until %s)", args[1], rule.Host, grant, view.Expires))
+		utils.Print(fmt.Sprintf("Allowed %s to %s once (grant %s, unused until %s)", args[1], rule.Host, rule.Grant, view.Expires))
 	},
 }
 

@@ -331,17 +331,40 @@ func RemoveBindingRule(configID, secret string, rule agentproxy.Rule) error {
 	})
 }
 
+// errGrantKept stops AddGrant's edit when the policy already holds a live grant like
+// the one asked for, so the file is not written.
+var errGrantKept = errors.New("the grant is already in the policy")
+
 // AddGrant adds an Allow Once grant for secret: a once-rule that the running proxy of
-// rule.Run honors for one request, or not at all after rule.Expires.
-func AddGrant(configID, secret string, rule agentproxy.Rule) error {
+// rule.Run honors for one request, or not at all after rule.Expires. It returns the
+// grant the policy holds. When secret already has a grant with rule's host, paths,
+// methods, run and link that has not ended or lapsed, it adds none and returns that
+// one as it is, so a second click on Allow Once does not let a second request through.
+func AddGrant(configID, secret string, rule agentproxy.Rule) (agentproxy.Rule, error) {
 	if !rule.Once || rule.Grant == "" || rule.Run == "" || rule.Link == "" || rule.Expires.IsZero() {
-		return errors.New("a grant needs once, expires, grant, run and link")
+		return rule, errors.New("a grant needs once, expires, grant, run and link")
 	}
 	if err := checkRule(secret, rule); err != nil {
-		return err
+		return rule, err
 	}
-	return editConfigPolicy(configID, func(root *yaml.Node) error {
+	added := rule
+	err := editConfigPolicy(configID, func(root *yaml.Node) error {
 		bindings := bindingsOf(root)
+		if rules := mapValue(bindings, secret); rules != nil && rules.Kind == yaml.SequenceNode {
+			now := time.Now()
+			for _, item := range rules.Content {
+				var r agentproxy.Rule
+				if item.Decode(&r) != nil || !r.Once || r.Run != rule.Run || r.Link != rule.Link || !now.Before(r.Expires) {
+					continue
+				}
+				like := rule
+				like.Grant = r.Grant
+				if sameRule(r, like) && !GrantEnded(r.Run, r.Grant) {
+					added = r
+					return errGrantKept
+				}
+			}
+		}
 		// A grant ID names one grant, so a second one with the same ID, perhaps for
 		// another run, is refused rather than taken for the first.
 		for i := 0; i+1 < len(bindings.Content); i += 2 {
@@ -360,6 +383,10 @@ func AddGrant(configID, secret string, rule agentproxy.Rule) error {
 		rules.Content = append(rules.Content, ruleNode(rule))
 		return nil
 	})
+	if errors.Is(err, errGrantKept) {
+		err = nil
+	}
+	return added, err
 }
 
 // RemoveGrant removes the once-rule with this grant ID from the policy file of

@@ -213,7 +213,7 @@ func TestAddAndRemoveGrant(t *testing.T) {
 	}
 	grant := agentproxy.Rule{Host: "api.vercel.com", Methods: []string{"POST"}, Once: true,
 		Expires: time.Date(2026, 12, 1, 18, 10, 0, 0, time.UTC), Grant: "g_0001", Run: "r_1f2e3d4c", Link: "lnk_00000001"}
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
 		t.Fatal(err)
 	}
 	cfg, _, err := LoadPolicyFile(path)
@@ -235,25 +235,113 @@ func TestAddAndRemoveGrant(t *testing.T) {
 	if err := RemoveGrant("cfg-1", "g_0001"); err != ErrNoSuchRule {
 		t.Fatalf("removing a grant that is gone: %v", err)
 	}
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
 		t.Fatal(err)
 	}
 	again := grant
 	again.Run = "r_99999999"
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", again); err == nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", again); err == nil {
 		t.Fatal("a second grant with the same ID was taken")
 	}
 	if err := RemoveGrant("cfg-1", "g_0001"); err != nil {
 		t.Fatal(err)
 	}
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "api.vercel.com", Once: true}); err == nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", agentproxy.Rule{Host: "api.vercel.com", Once: true}); err == nil {
 		t.Fatal("a grant with no expiry, grant ID or run was added")
 	}
 	// The proxy never matches a grant with no link, so one is not written.
 	noLink := grant
 	noLink.Link = ""
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", noLink); err == nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", noLink); err == nil {
 		t.Fatal("a grant with no link was added")
+	}
+	assertKept(t, path)
+}
+
+func TestAddGrantKeepsALiveGrantLikeIt(t *testing.T) {
+	path := policyFixture(t)
+	grants := func() []agentproxy.Rule {
+		t.Helper()
+		cfg, _, err := LoadPolicyFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(cfg.Bindings["VERCEL_TOKEN"], func(r agentproxy.Rule) bool { return !r.Once })
+	}
+	add := func(id string, expires time.Time, change func(*agentproxy.Rule)) agentproxy.Rule {
+		t.Helper()
+		rule := agentproxy.Rule{Host: "api.vercel.com", Paths: []string{"/v1/**", "/v2/**"}, Methods: []string{"POST", "PUT"}, Once: true,
+			Expires: expires.UTC().Truncate(time.Second), Grant: id, Run: "r_00000001", Link: "lnk_00000001"}
+		if change != nil {
+			change(&rule)
+		}
+		got, err := AddGrant("cfg-1", "VERCEL_TOKEN", rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := add("g_0001", time.Now().Add(time.Minute), nil)
+	if first.Grant != "g_0001" {
+		t.Fatalf("the first grant is %+v", first)
+	}
+	// The same grant asked for again, with its methods and paths in another order and
+	// a later expiry, is the first one, unchanged.
+	again := add("g_0002", time.Now().Add(time.Hour), func(r *agentproxy.Rule) {
+		r.Methods, r.Paths = []string{"put", "POST"}, []string{"/v2/**", "/v1/**"}
+	})
+	if again.Grant != "g_0001" || !again.Expires.Equal(first.Expires) {
+		t.Fatalf("asked again, AddGrant returned %+v, want g_0001 until %s", again, first.Expires)
+	}
+	if got := grants(); len(got) != 1 || got[0].Grant != "g_0001" || !got[0].Expires.Equal(first.Expires) {
+		t.Fatalf("grants after asking again: %+v", got)
+	}
+
+	// A grant that differs in methods, paths, host, link or run is another grant.
+	for i, change := range []func(*agentproxy.Rule){
+		func(r *agentproxy.Rule) { r.Methods = []string{"POST"} },
+		func(r *agentproxy.Rule) { r.Paths = nil },
+		func(r *agentproxy.Rule) { r.Host = "api.other.com" },
+		func(r *agentproxy.Rule) { r.Link = "lnk_00000002" },
+		func(r *agentproxy.Rule) { r.Run = "r_00000002" },
+	} {
+		id := "g_01" + string(rune('0'+i))
+		if got := add(id, time.Now().Add(time.Minute), change); got.Grant != id {
+			t.Errorf("change %d: AddGrant returned %s, want the new %s", i, got.Grant, id)
+		}
+	}
+	if got := grants(); len(got) != 6 {
+		t.Fatalf("%d grants after five that differ, want 6: %+v", len(got), got)
+	}
+
+	// Once the proxy of the grant's run reports it ended, the same grant is a new one.
+	// A grant_ended of another run, or another event of its run, ends nothing.
+	events := `{"v":1,"seq":1,"run":"r_00000002","type":"grant_ended","grant":"g_0001"}` + "\n" +
+		`{"v":1,"seq":2,"run":"r_00000001","type":"grant_consumed","grant":"g_0001"}` + "\n"
+	if err := WriteFileAtomic(EventsPath(), []byte(events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := add("g_0003", time.Now().Add(time.Minute), nil); got.Grant != "g_0001" {
+		t.Fatalf("with no grant_ended of its run, AddGrant returned %s, want g_0001", got.Grant)
+	}
+	events += `{"v":1,"seq":3,"run":"r_00000001","type":"grant_ended","reason":"used","grant":"g_0001"}` + "\n"
+	if err := WriteFileAtomic(EventsPath(), []byte(events)); err != nil {
+		t.Fatal(err)
+	}
+	if got := add("g_0004", time.Now().Add(time.Minute), nil); got.Grant != "g_0004" {
+		t.Fatalf("after g_0001 ended, AddGrant returned %s, want the new g_0004", got.Grant)
+	}
+
+	// A grant whose time is up is not taken for a live one.
+	if err := RemoveGrant("cfg-1", "g_0004"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveGrant("cfg-1", "g_0001"); err != nil {
+		t.Fatal(err)
+	}
+	add("g_0005", time.Now().Add(-time.Second), nil)
+	if got := add("g_0006", time.Now().Add(time.Minute), nil); got.Grant != "g_0006" {
+		t.Fatalf("after g_0005 lapsed, AddGrant returned %s, want the new g_0006", got.Grant)
 	}
 	assertKept(t, path)
 }
@@ -265,7 +353,7 @@ func TestRemoveBindingRuleLeavesAGrantForTheSameHost(t *testing.T) {
 	if _, err := AddBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {
 		t.Fatal(err)
 	}
-	if err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
+	if _, err := AddGrant("cfg-1", "VERCEL_TOKEN", grant); err != nil {
 		t.Fatal(err)
 	}
 	if err := RemoveBindingRule("cfg-1", "VERCEL_TOKEN", standing); err != nil {

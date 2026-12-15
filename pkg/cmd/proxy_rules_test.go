@@ -146,6 +146,34 @@ func TestProxyRulesAllowOnceWritesAGrantForTheRunningProxy(t *testing.T) {
 	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 || !rules[0].Once || rules[0].Grant != grant.Grant || rules[0].Run != info.Run || rules[0].Link != link {
 		t.Fatalf("VERCEL_TOKEN rules = %+v", rules)
 	}
+	// Allow Once clicked twice, one after the other or at the same time, prints the
+	// grant that is there and writes no second one.
+	again := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "POST", "--link", link)
+	if want := "Allowed VERCEL_TOKEN to api.vercel.com once (grant " + grant.Grant + ", unused until " + grant.Expires + ")"; again.code != 0 || strings.TrimSpace(again.stdout) != want {
+		t.Fatalf("allow-once again exited %d, printed %q, want %q: %s", again.code, again.stdout, want, again.stderr)
+	}
+	var wg sync.WaitGroup
+	twice := make([]proxyGrantView, 2)
+	for i := range twice {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			run := runCLI(t, home, "proxy", "rules", "allow-once", "web/dev", "VERCEL_TOKEN", "--host", "api.vercel.com", "--method", "post", "--link", link, "--json")
+			if err := json.Unmarshal([]byte(run.stdout), &twice[i]); run.code != 0 || err != nil {
+				t.Errorf("allow-once at the same time exited %d (%v): %s", run.code, err, run.stderr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	for _, view := range twice {
+		if view.Grant != grant.Grant || view.Expires != grant.Expires {
+			t.Errorf("allow-once at the same time printed %+v, want grant %s until %s", view, grant.Grant, grant.Expires)
+		}
+	}
+	cfg, _, _ = proxy.LoadPolicyFile(proxy.ConfigPolicyPath("cfg-web-dev"))
+	if rules := cfg.Bindings["VERCEL_TOKEN"]; len(rules) != 1 {
+		t.Fatalf("after four clicks, VERCEL_TOKEN rules = %+v", rules)
+	}
 	waitUntil(t, "the running proxy to reload the grant", func() bool {
 		data, _ := os.ReadFile(proxy.EventsPath())
 		return strings.Contains(string(data), `"type":"policy_reloaded"`)
