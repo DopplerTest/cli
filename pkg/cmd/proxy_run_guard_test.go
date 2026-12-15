@@ -111,6 +111,13 @@ func TestInsideAProxyRunTheCLIRefusesCommandsThatChangeTheProxyOrTheLogin(t *tes
 		{"login revoke", nil},
 		{"logout", nil},
 		{"setup", []string{"-p", "web", "-c", "dev", "--no-interactive"}},
+		{"configure", nil},
+		{"configure get", []string{"token", "--plain"}},
+		{"configure set", []string{"api-host=https://example.com"}},
+		{"configure unset", []string{"api-host"}},
+		{"configure reset", []string{"--yes"}},
+		{"configure debug", nil},
+		{"configure options", nil},
 	} {
 		run := runCLIIn(t, home, home, mark, append(strings.Fields(tc.command), tc.args...)...)
 		if run.code != 1 || !strings.Contains(run.stderr, " "+tc.command+"` "+notAvailable) {
