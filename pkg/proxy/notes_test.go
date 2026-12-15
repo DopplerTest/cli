@@ -44,6 +44,7 @@ func TestAgentNotesSayWhatTheAgentNeeds(t *testing.T) {
 		"The AWS CLI and SDKs show",                                // a 403 with no body is the same refusal
 		"waiting for them to approve",                              // what to say while the user decides
 		"try the request again",                                    // once the user has approved
+		"approve one request only",                                 // an Allow Once approval covers one request
 		"set the policy for secrets with no binding to \"Ask me\"", // the remedy when nobody is asked
 		"do the task the way you would anywhere else",              // the proxy is not the job
 		"Do not ask the user for a credential's value",             // the agent never needs a real one

@@ -48,8 +48,10 @@ A destination that is not listed is not off limits. Make the request. The proxy
 refuses that first request and, when the Doppler Agent Proxy app is open, the user is
 asked there whether to allow the secret at that host. Tell the user you are waiting
 for them to approve the destination in the application, and try the request again
-once they say they have. If they approve, carry on with your task. If they decline,
-or no approval comes, tell the user that you cannot send the request under these
+once they say they have. If they approve, carry on with your task. The user may
+approve one request only. Then the next request to that destination is refused and
+they are asked again, so wait for them the same way each time. If they decline, or
+no approval comes, tell the user that you cannot send the request under these
 instructions, and that they can add the host to that secret in the application, or
 set the policy for secrets with no binding to "Ask me". Never decide on their behalf
 that a destination is not allowed, and never go looking for another way to reach it:
@@ -60,12 +62,12 @@ a refusal is the user's decision, not an obstacle.
 A refused request comes back as HTTP 403 with a body that starts
 "Doppler agent-proxy refused", or the connection fails. The AWS CLI and SDKs show
 only the 403 and not the body, so treat a 403 from them the same way. A refusal is
-one of two things. Either it is the first request to a destination the user has not
-allowed yet, and they are being asked about it now, so wait for them and try once
-more when they say so. Or the user declined it. Then tell the user which secret and
-which host you need and what for, and stop. A destination the user denied stays
-refused and is not asked about again, so ask the user about it and do not look for
-another way to reach it.
+one of two things. Either the user has not allowed the destination yet, or allowed
+one request to it that is now used, and they are being asked about it now, so wait
+for them and try once more when they say so. Or the user declined it. Then tell the
+user which secret and which host you need and what for, and stop. A destination the
+user denied stays refused and is not asked about again, so ask the user about it and
+do not look for another way to reach it.
 
 Two more cases come up. {{upgrades}} And a placeholder works with git only over
 HTTPS: use HTTPS remotes, and give git the token for that one command, for example
